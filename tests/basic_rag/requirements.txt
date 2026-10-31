@@ -1,0 +1,10 @@
+# LlamaIndex Core and Gemini Integration
+llama-index-core
+llama-index-llms-gemini
+llama-index-embeddings-gemini
+
+# Environment and Configuration
+python-dotenv
+
+# PDF Parsing
+pypdf

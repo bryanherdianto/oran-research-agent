@@ -1,0 +1,12 @@
+fastmcp
+llama-index
+llama-index-llms-ollama
+llama-index-embeddings-ollama
+python-dotenv
+arxiv
+pyalex
+beautifulsoup4
+docx2txt
+selenium
+webdriver-manager
+requests

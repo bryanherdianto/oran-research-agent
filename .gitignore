@@ -1,0 +1,19 @@
+# Environment
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv
+venv/
+env/
+.pytest_cache/
+
+# IDEs
+.vscode/
+.idea/
+
+# ChromaDB persistence
+chroma_db/
+**/chroma_db/

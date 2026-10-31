@@ -1,0 +1,12 @@
+fastmcp
+llama-index
+llama-index-llms-google-genai
+llama-index-embeddings-google-genai
+python-dotenv
+arxiv
+pyalex
+beautifulsoup4
+docx2txt
+selenium
+webdriver-manager
+requests

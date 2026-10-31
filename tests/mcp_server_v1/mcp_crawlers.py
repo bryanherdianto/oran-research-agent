@@ -1,0 +1,419 @@
+import os
+import sys
+import requests
+import arxiv
+import pyalex
+from pyalex import Works
+from bs4 import BeautifulSoup
+from urllib.parse import urljoin
+import logging
+import zipfile
+import time
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from webdriver_manager.chrome import ChromeDriverManager
+from mcp.server.fastmcp import FastMCP
+
+# Initialize FastMCP Server
+mcp = FastMCP("Telecom-Crawler-Server")
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    stream=sys.stderr,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+}
+
+
+def download_file(url, save_dir, filename=None):
+    """Helper to download a file from a URL to a local directory."""
+    if not os.path.exists(save_dir):
+        os.makedirs(save_dir)
+
+    local_filename = filename if filename else url.split("/")[-1]
+    # Remove fragments or query params from filename
+    local_filename = local_filename.split("?")[0].split("#")[0]
+
+    # Use os.path.join for cross-platform path handling
+    local_path = os.path.normpath(os.path.join(save_dir, local_filename))
+
+    # Skip if already exists
+    if os.path.exists(local_path):
+        logger.info(f"Skipping {local_filename} (already exists)")
+        return local_path
+
+    try:
+        logger.info(f"Downloading: {url}")
+        with requests.get(url, headers=HEADERS, stream=True) as r:
+            r.raise_for_status()
+            with open(local_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=8192):
+                    f.write(chunk)
+        logger.info(f"Saved to {local_path}")
+        return local_path
+    except Exception as e:
+        logger.error(f"Failed to download {url}: {e}")
+        return None
+
+
+@mcp.tool()
+def fetch_arxiv_papers(
+    query: str = "O-RAN", max_results: int = 5, save_dir: str = "data/arxiv"
+):
+    """
+    Fetches latest papers from ArXiv using the official API.
+    """
+    try:
+        logger.info(f"--- Fetching ArXiv papers for query: '{query}' ---")
+
+        # Construct client
+        client = arxiv.Client()
+        search = arxiv.Search(
+            query=query,
+            max_results=max_results,
+            sort_by=arxiv.SortCriterion.SubmittedDate,
+        )
+
+        downloaded_files = []
+        for result in client.results(search):
+            title = result.title.replace("/", "-").replace(
+                ":", "-"
+            )  # Sanitize filename
+            filename = f"{result.entry_id.split('/')[-1]}_{title[:30]}.pdf"
+
+            path = download_file(result.pdf_url, save_dir, filename)
+            if path:
+                downloaded_files.append(path)
+
+        return downloaded_files
+    except Exception as e:
+        logger.error(f"ArXiv Error: {e}")
+        return f"Error while fetching ArXiv papers: {str(e)}"
+
+
+@mcp.tool()
+def fetch_3gpp_spec(
+    series="38", spec_number="331", release="Rel-18", save_dir="data/3gpp"
+):
+    """
+    Browses the 3GPP FTP/HTTP directory for a specific Series and Spec.
+    Downloads the ZIP and automatically extracts it for LLM analysis.
+    """
+    # Normalize inputs
+    series = str(series).strip()
+    spec_number = str(spec_number).strip().replace(".", "")
+    release = str(release).strip()
+
+    logger.info(f"--- Fetching 3GPP Spec {series}.{spec_number} ({release}) ---")
+
+    # 3GPP file server structure
+    base_url = f"https://www.3gpp.org/ftp/Specs/latest/{release}/{series}_series/"
+
+    try:
+        # Step 1: Check if the series directory exists
+        response = requests.get(base_url, headers=HEADERS, timeout=15)
+        if response.status_code != 200:
+            logger.error(f"Could not access 3GPP Series URL: {base_url}")
+            return []
+
+        # Step 2: Find the specific spec folder
+        soup = BeautifulSoup(response.text, "html.parser")
+        links = soup.find_all("a")
+
+        matching_files = []
+        target_token = (series + spec_number).lower()
+
+        for link in links:
+            href = link.get("href")
+            if not href:
+                continue
+
+            # Extract just the filename from potentially complex href
+            filename = href.strip().split("/")[-1].lower()
+
+            if filename.startswith(target_token) and filename.endswith(".zip"):
+                file_url = urljoin(base_url, href)
+                matching_files.append(file_url)
+
+        if matching_files:
+            # Sort to get the latest version (e.g. i20 > i10)
+            matching_files.sort()
+            latest_url = matching_files[-1]
+            logger.info(f"Found latest version: {latest_url}")
+
+            zip_path = download_file(latest_url, save_dir)
+            if not zip_path or not zip_path.endswith(".zip"):
+                return [zip_path] if zip_path else []
+
+            # Step 3: Automatically extract the ZIP content
+            logger.info(f"Extracting {zip_path}...")
+            extracted_files = []
+            try:
+                with zipfile.ZipFile(zip_path, "r") as zip_ref:
+                    zip_ref.extractall(save_dir)
+                    for file_info in zip_ref.infolist():
+                        extracted_path = os.path.join(save_dir, file_info.filename)
+                        extracted_files.append(extracted_path)
+
+                logger.info(f"Extracted files for LLM: {extracted_files}")
+
+                # Delete the ZIP file after successful extraction to save space
+                try:
+                    os.remove(zip_path)
+                    logger.info(f"Deleted source zip: {zip_path}")
+                except Exception as del_err:
+                    logger.warning(f"Could not delete zip file: {del_err}")
+
+                return extracted_files
+            except Exception as unzip_err:
+                logger.error(f"Unzip failed: {unzip_err}")
+                return [zip_path]
+        else:
+            logger.warning(f"No document found for {series}.{spec_number} in {release}")
+            return []
+
+    except Exception as e:
+        logger.error(f"Error scraping 3GPP: {e}")
+        return f"Error while fetching 3GPP specs: {str(e)}"
+
+
+@mcp.tool()
+def fetch_oran_specs(
+    query: str = None, max_results: int = 3, save_dir: str = "data/oran"
+):
+    """
+    Uses Selenium to scrape O-RAN Alliance specifications from the portal.
+    Supports filtering by workgroup or spec name (e.g., 'WG1', 'A1', 'Slicing').
+    """
+    # Force max_results to be an integer
+    try:
+        max_results = int(max_results)
+    except:
+        max_results = 3
+
+    logger.info(f"--- Fetching O-RAN Specs (Query: {query}) via Selenium ---")
+
+    chrome_options = Options()
+    chrome_options.add_argument("--headless=new")
+    chrome_options.add_argument("--no-sandbox")
+    chrome_options.add_argument("--disable-dev-shm-usage")
+    chrome_options.add_argument("--disable-gpu")
+    chrome_options.add_argument("--remote-debugging-port=9222")
+
+    service = Service(ChromeDriverManager().install())
+    driver = webdriver.Chrome(service=service, options=chrome_options)
+
+    downloaded = []
+
+    try:
+        # Step 1: Browse the new O-RAN specifications portal
+        url = "https://specifications.o-ran.org/specifications"
+        driver.get(url)
+
+        # Wait for the specifications table to load (it can be slow)
+        WebDriverWait(driver, 40).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, "table tbody tr"))
+        )
+
+        # Small sleep to allow JS to finish rendering the table cells
+        time.sleep(5)
+
+        # Iterating through rows to extract the spec name and its matching download link
+        rows = driver.find_elements(By.CSS_SELECTOR, "table tbody tr")
+
+        count = 0
+        for row in rows:
+            if count >= max_results:
+                break
+
+            cells = row.find_elements(By.TAG_NAME, "td")
+            if len(cells) < 2:
+                continue
+
+            # Extract full text of the row to check against the query
+            row_text = row.text.lower()
+
+            # Split query into words to match more flexibly
+            query_words = query.lower().split() if query else []
+            match = True
+            for word in query_words:
+                if word not in row_text:
+                    match = False
+                    break
+
+            if query and not match:
+                continue
+
+            # Usually the first or second column has the Title/Spec Number
+            title = cells[1].text.strip()
+            spec_id = cells[0].text.strip()
+
+            # Sanitize filename: remove spaces, slashes, etc.
+            safe_name = (
+                "".join(
+                    c
+                    for c in f"{spec_id}_{title}"
+                    if c.isalnum() or c in (" ", ".", "-", "_")
+                )
+                .strip()
+                .replace(" ", "_")
+            )
+
+            # Find the download link in this specific row
+            try:
+                download_link = row.find_element(By.TAG_NAME, "a")
+                href = download_link.get_attribute("href")
+
+                if href and (".pdf" in href or "download" in href):
+                    filename = f"{safe_name[:100]}.pdf"  # Truncate very long names
+                    logger.info(f"Targeting O-RAN Spec: {filename}")
+
+                    path = download_file(href, save_dir, filename)
+                    if path:
+                        downloaded.append(path)
+                        count += 1
+            except Exception:
+                continue
+
+        if not downloaded:
+            logger.warning(
+                "No O-RAN PDFs found. The portal structure might have changed."
+            )
+            return "No O-RAN specifications found for the given query. The site structure might have changed or none match the query."
+
+    except Exception as e:
+        logger.error(f"Selenium error during O-RAN crawl: {e}")
+        return f"Error during O-RAN crawling: {str(e)}"
+    finally:
+        driver.quit()
+
+    return downloaded
+
+
+@mcp.tool()
+def fetch_oai_docs(query=None, max_results=5, save_dir="data/oai"):
+    """
+    Crawls OpenAirInterface (OAI) GitLab for documentation using the REST API.
+    Supports filtering by filename or path (e.g., 'F1', 'NGC', 'L2').
+    """
+    # Ensure max_results is an integer
+    try:
+        max_results = int(max_results)
+    except (ValueError, TypeError):
+        max_results = 5
+
+    logger.info(f"--- Fetching OAI Documentation (Query: {query}) via GitLab API ---")
+
+    # URL for OAI repository tree
+    api_url = "https://gitlab.eurecom.fr/api/v4/projects/oai%2Fopenairinterface5g/repository/tree"
+
+    params = {"path": "doc", "ref": "develop", "per_page": 100, "recursive": True}
+
+    try:
+        response = requests.get(api_url, params=params, timeout=15)
+        logger.info(f"OAI API Status: {response.status_code}")
+
+        if response.status_code != 200:
+            logger.error(f"API Error: {response.text}")
+            return []
+
+        files = response.json()
+        logger.info(f"API found {len(files)} potential items in 'doc/'")
+
+        downloaded = []
+
+        for file in files:
+            # Match .md and .pdf files specifically
+            if file.get("type") == "blob" and file["name"].lower().endswith(
+                (".md", ".pdf")
+            ):
+                # Filter by query if provided (check folder path or filename)
+                if query and query.lower() not in file["path"].lower():
+                    continue
+
+                # The GitLab API requires paths to be URL encoded (slashes become %2F)
+                file_path_encoded = file["path"].replace("/", "%2F")
+                raw_url = f"https://gitlab.eurecom.fr/api/v4/projects/oai%2Fopenairinterface5g/repository/files/{file_path_encoded}/raw?ref=develop"
+
+                logger.info(f"Attempting to download OAI doc: {file['name']}")
+                path = download_file(raw_url, save_dir, file["name"])
+                if path:
+                    downloaded.append(path)
+
+                # Use the configured record limit
+                if len(downloaded) >= max_results:
+                    break
+
+        return downloaded
+
+    except Exception as e:
+        logger.error(f"Error crawling OAI GitLab: {e}")
+        return f"Error while fetching OAI documents: {str(e)}"
+
+
+@mcp.tool()
+def fetch_openalex_papers(
+    query, organization=None, max_results=5, save_dir="data/openalex"
+):
+    """
+    Uses OpenAlex API to find Open Access versions of papers (IEEE/ACM).
+    """
+    # Ensure max_results is an integer
+    try:
+        max_results = int(max_results)
+    except (ValueError, TypeError):
+        max_results = 5
+
+    logger.info(
+        f"--- Fetching {organization if organization else ''} papers for '{query}' via OpenAlex ---"
+    )
+
+    pyalex.config.email = "you@example.com"
+
+    downloaded = []
+
+    try:
+        # Build query
+        works_query = Works().search(query).filter(is_oa=True)
+        if organization:
+            # Filter for publishers like IEEE or ACM
+            works_query = works_query.filter(publisher=organization)
+
+        results = works_query.get()[:max_results]
+
+        for work in results:
+            oa_url = work.get("best_oa_location", {}).get("pdf_url")
+            if oa_url:
+                # Skip MDPI links as they often block automated downloads with 403 Forbidden
+                if "mdpi.com" in oa_url.lower():
+                    logger.info(f"Skipping MDPI paper to avoid 403 Forbidden: {oa_url}")
+                    continue
+
+                title = (
+                    work.get("display_name", "paper")
+                    .replace("/", "-")
+                    .replace(":", "-")
+                )
+                filename = f"openalex_{title[:40]}.pdf"
+                path = download_file(oa_url, save_dir, filename)
+                if path:
+                    downloaded.append(path)
+
+        return downloaded
+
+    except Exception as e:
+        logger.error(f"OpenAlex error: {e}")
+        return []
+
+
+if __name__ == "__main__":
+    mcp.run()
