@@ -69,8 +69,10 @@ streamlit run main/app.py
 
 The app opens at <http://localhost:8501>.
 
+The library starts empty. Ask the agent to fetch documents, or upload your own from the sidebar. Either way they are saved in `main/rag/data/` and indexed on your next question.
+
 > [!NOTE]
-> The repo ships with three arXiv papers as sample documents. O-RAN and 3GPP specifications are not included. Ask the agent to fetch the ones you need, or upload your own copies. Full specifications can be large: 3GPP TS 38.331 alone produces about 6,400 chunks to embed, which uses paid API quota.
+> Embedding uses paid API quota, and full specifications can be large. 3GPP TS 38.331 alone produces about 6,400 chunks.
 
 ## Configuration
 
@@ -110,7 +112,7 @@ main/
 │   ├── llm.py           Gemini models and image captioning
 │   ├── index.py         Parsing, chunking and indexing
 │   ├── query_tool.py    Library search exposed as an agent tool
-│   └── data/            Documents the agent can search (new files are git-ignored)
+│   └── data/            Your documents (created on first run, git-ignored)
 └── telecom_mcp/
     ├── server.py        MCP server with the crawler tools
     └── client_tools.py  Starts the server and loads its tools
@@ -125,5 +127,3 @@ main/
 ## Built with
 
 [LlamaIndex](https://www.llamaindex.ai/), [Gemini API](https://ai.google.dev/), [Model Context Protocol](https://modelcontextprotocol.io/), [ChromaDB](https://www.trychroma.com/), [PyMuPDF4LLM](https://github.com/pymupdf/pymupdf4llm) and [Streamlit](https://streamlit.io/).
-
-The sample papers belong to their respective authors.
