@@ -1,19 +1,20 @@
+import hashlib
+import json
 import os
 import re
 import shutil
-import json
-import hashlib
+import threading
 from pathlib import Path
+
 import chromadb
-import pymupdf4llm
-from llama_index.core import VectorStoreIndex, Settings, StorageContext, Document
-from llama_index.core.node_parser import MarkdownNodeParser, TokenTextSplitter
-from llama_index.core.ingestion import IngestionPipeline
-from llama_index.vector_stores.chroma import ChromaVectorStore
 import docx2txt
+import pymupdf4llm
+from llama_index.core import Settings, VectorStoreIndex
+from llama_index.core.schema import TextNode
+from llama_index.vector_stores.chroma import ChromaVectorStore
 
 # Relative import for package structure
-from .llm import describe_image, get_embed_model, get_llm
+from .llm import EMBED_MODEL, describe_image, get_embed_model, get_llm
 
 # Directory paths
 SCRIPT_DIR = Path(__file__).parent
@@ -24,10 +25,26 @@ CACHE_DIR = SCRIPT_DIR / "cache"
 
 # Ensure directories exist
 os.makedirs(CACHE_DIR, exist_ok=True)
-os.makedirs(DATA_DIR, exist_ok=True)  # Ensure data dir exists
+os.makedirs(DATA_DIR, exist_ok=True)
 
 DOC_CACHE_PATH = CACHE_DIR / "doc_cache.json"
 IMG_CACHE_PATH = CACHE_DIR / "image_cache.json"
+
+SUPPORTED_SUFFIXES = {".pdf", ".docx", ".md"}
+
+# Chunk size limit (in characters) for splitting large sections
+CHUNK_SIZE = 800
+CHUNK_OVERLAP = 50
+
+# Chunks written per step, so an interrupted build resumes close to where it stopped
+WRITE_BATCH = 500
+
+# One collection per embedding model, because their vectors are not comparable
+COLLECTION_NAME = "docs-" + re.sub(r"[^a-zA-Z0-9]+", "-", EMBED_MODEL).strip("-")
+
+_lock = threading.Lock()
+_index = None
+_synced_files = None
 
 
 def get_file_hash(path):
@@ -74,425 +91,332 @@ def get_image_description(image_path, img_cache):
         return "Image processing failed."
 
 
-def load_documents_with_smart_parsing():
-    """
-    Loads PDFs using pymupdf4llm for Tables and Gemini for Images,
-    skipping already processed documents.
-    """
-    all_documents = []
-    # Find all supported files: PDF, DOCX, and Markdown
-    pdf_files = list(DATA_DIR.rglob("*.pdf"))
-    docx_files = list(DATA_DIR.rglob("*.docx"))
-    md_files = list(DATA_DIR.rglob("*.md"))
+def parse_pdf(file_path, rel_path, img_cache):
+    """Converts a PDF to Markdown and replaces its images with text descriptions."""
+    doc_img_dir = IMG_DIR / re.sub(r"[^\w-]", "_", rel_path)
+    if doc_img_dir.exists():
+        shutil.rmtree(doc_img_dir)
+    os.makedirs(doc_img_dir)
 
-    all_files = pdf_files + docx_files + md_files
-
-    doc_cache = load_json_cache(DOC_CACHE_PATH)
-    img_cache = load_json_cache(IMG_CACHE_PATH)
-
-    print(
-        f"[INFO] Found {len(all_files)} file(s) ({len(pdf_files)} PDF, {len(docx_files)} DOCX, {len(md_files)} MD). Starting Incremental ingestion..."
+    text = pymupdf4llm.to_markdown(
+        str(file_path),
+        write_images=True,
+        image_path=str(doc_img_dir),
+        image_format="png",
     )
 
-    for file_path in all_files:
-        pdf_hash = get_file_hash(file_path)
-        fname = file_path.name
-        suffix = file_path.suffix.lower()
-        final_text = ""
-        meta = {}
+    for img_link in re.findall(r"!\[.*?\]\((.*?)\)", text):
+        img_path = doc_img_dir / Path(img_link).name
+        if not img_path.exists():
+            continue
 
-        if fname in doc_cache and doc_cache[fname]["hash"] == pdf_hash:
-            print(f"  - Loading cached document: {fname}")
-            cached_data = doc_cache[fname]
-            final_text = cached_data["text"]
-            meta = cached_data["metadata"]
-            # Fall through to section splitting below (don't continue)
+        # Option to skip images for faster ingestion
+        if os.environ.get("SKIP_IMAGES", "false").lower() == "true":
+            description = "Image description skipped (Fast Mode)."
         else:
-            print(f"  - Processing new or changed: {fname}")
+            description = get_image_description(str(img_path), img_cache)
 
-            if suffix == ".pdf":
-                # Convert PDF to Markdown and extract images
-                doc_img_dir = IMG_DIR / fname.replace(".", "_")
-                if os.path.exists(doc_img_dir):
-                    shutil.rmtree(doc_img_dir)
-                os.makedirs(doc_img_dir)
+        replacement = f"\n**[IMAGE DIAGRAM: {description}]**\n"
+        text = text.replace(f"![]({img_link})", replacement)
+        text = text.replace(f"![Image]({img_link})", replacement)
 
-                md_text = pymupdf4llm.to_markdown(
-                    str(file_path),
-                    write_images=True,
-                    image_path=str(doc_img_dir),
-                    image_format="png",
-                )
+    return text
 
-                image_links = re.findall(r"!\[.*?\]\((.*?)\)", md_text)
-                final_text = md_text
 
-                for img_rel_path in image_links:
-                    # pymupdf4llm returns relative path to image inside doc_img_dir
-                    full_img_path = str(doc_img_dir / Path(img_rel_path).name)
+def build_metadata(rel_path):
+    """Derives source metadata from the crawler folder, falling back to the filename."""
+    fname = Path(rel_path).name
+    fname_lower = fname.lower()
+    folder = Path(rel_path).parts[0].lower()
 
-                    if os.path.exists(full_img_path):
-                        # Option to skip images for faster ingestion
-                        if os.environ.get("SKIP_IMAGES", "false").lower() == "true":
-                            description = "Image description skipped (Fast Mode)."
-                        else:
-                            description = get_image_description(
-                                full_img_path, img_cache
-                            )
+    source_org = "Unknown"
+    doc_type = "uncategorized"
+    doc_id = fname
 
-                        replacement = f"\n**[IMAGE DIAGRAM: {description}]**\n"
+    if folder == "arxiv" or "arxiv" in fname_lower or re.match(r"\d{4}\.\d{4,5}", fname):
+        source_org, doc_type = "ArXiv", "academic_paper"
+    elif folder == "openalex" or fname_lower.startswith("openalex"):
+        source_org, doc_type = "OpenAlex", "academic_paper"
+    elif folder == "oran" or "o-ran" in fname_lower or "oran" in fname_lower:
+        source_org, doc_type = "O-RAN", "technical_spec"
+    elif folder == "oai":
+        source_org, doc_type = "OAI", "documentation"
+    elif (
+        folder == "3gpp"
+        or "3gpp" in fname_lower
+        or re.match(r"(ts ?)?\d{2}\.?\d{3}\b", fname_lower)
+    ):
+        source_org, doc_type = "3GPP", "technical_spec"
+        spec_match = re.search(r"(\d{2})\.?(\d{3})", fname)
+        if spec_match:
+            doc_id = f"TS {spec_match.group(1)}.{spec_match.group(2)}"
+    elif "ieee" in fname_lower:
+        source_org, doc_type = "IEEE", "academic_paper"
+    elif "acm" in fname_lower:
+        source_org, doc_type = "ACM", "academic_paper"
 
-                        # Match various markdown image formats
-                        final_text = final_text.replace(
-                            f"![]({img_rel_path})", replacement
-                        )
-                        final_text = final_text.replace(
-                            f"![Image]({img_rel_path})", replacement
-                        )
-            elif suffix == ".docx":
-                # Extract text using docx2txt
-                final_text = docx2txt.process(str(file_path))
-            elif suffix == ".md":
-                # Read Markdown text directly
-                with open(file_path, "r", encoding="utf-8") as f:
-                    final_text = f.read()
+    year_match = re.search(r"(?<!\d)20[12]\d(?!\d)", fname)
+    version_match = re.search(r"v\d+(\.\d+)+|Rel-\d+", fname, re.IGNORECASE)
 
-            # Determine metadata based on Unified Schema
-            fname_lower = fname.lower()
-            source_org = "Unknown"
-            doc_id = fname
-            doc_type = "uncategorized"
-            version = "unknown"
-            publish_year = "unknown"
+    return {
+        "source_file": fname,
+        "source_org": source_org,
+        "doc_id": doc_id,
+        "doc_type": doc_type,
+        "version": version_match.group(0) if version_match else "unknown",
+        "publish_year": year_match.group(0) if year_match else "unknown",
+    }
 
-            if (
-                "3gpp" in fname_lower
-                or "ts " in fname_lower
-                or re.search(r"\d{2}\.\d{3}", fname)
+
+def load_text(rel_path, doc_cache, img_cache):
+    """Returns a document's text, parsing it only if it is new or has changed."""
+    file_path = DATA_DIR / rel_path
+    file_hash = get_file_hash(file_path)
+
+    cached = doc_cache.get(rel_path)
+    if cached and cached["hash"] == file_hash:
+        return cached["text"]
+
+    print(f"  - Processing new or changed: {rel_path}")
+    suffix = file_path.suffix.lower()
+    if suffix == ".pdf":
+        text = parse_pdf(file_path, rel_path, img_cache)
+    elif suffix == ".docx":
+        text = docx2txt.process(str(file_path))
+    else:
+        text = file_path.read_text(encoding="utf-8")
+
+    doc_cache[rel_path] = {"hash": file_hash, "text": text}
+    save_json_cache(DOC_CACHE_PATH, doc_cache)
+    save_json_cache(IMG_CACHE_PATH, img_cache)
+    return text
+
+
+def split_table_by_rows(table_text, chunk_size):
+    """
+    Splits a markdown table into chunks by rows, preserving the header.
+    Returns a list of table chunk strings.
+    """
+    lines = table_text.strip().split("\n")
+    if len(lines) < 2:
+        return [table_text]
+
+    # Find header and separator
+    header_line = None
+    separator_line = None
+    data_start_idx = 0
+
+    for i, line in enumerate(lines):
+        if "|" in line:
+            if header_line is None:
+                header_line = line
+            elif separator_line is None and re.match(
+                r"^\|?[\s\-:|]+\|?$", line
             ):
-                source_org = "3GPP"
-                doc_type = "technical_spec"
-                spec_match = re.search(r"(\d{2}\.\d{3})", fname)
-                if spec_match:
-                    doc_id = f"TS {spec_match.group(1)}"
-            elif "oran" in fname_lower:
-                source_org = "O-RAN"
-                doc_type = "technical_spec"
-            elif "arxiv" in fname_lower or re.match(r"\d{4}\.\d{4,5}", fname):
-                source_org = "ArXiv"
-                doc_type = "academic_paper"
-            elif "ieee" in fname_lower:
-                source_org = "IEEE"
-                doc_type = "academic_paper"
-            elif "acm" in fname_lower:
-                source_org = "ACM"
-                doc_type = "academic_paper"
+                separator_line = line
+                data_start_idx = i + 1
+                break
 
-            year_match = re.search(r"20(1|2)\d", fname)
-            if year_match:
-                publish_year = year_match.group(0)
+    if header_line is None or separator_line is None:
+        # Not a proper table, return as-is
+        return [table_text]
 
-            # Try to extract version
-            version_match = re.search(r"(v\d+\.\d+\.\d+|Rel-\d+)", fname, re.IGNORECASE)
-            if version_match:
-                version = version_match.group(0)
+    header_block = header_line + "\n" + separator_line + "\n"
+    header_size = len(header_block)
 
-            meta = {
-                "source_file": fname,
-                "source_org": source_org,
-                "doc_id": doc_id,
-                "doc_type": doc_type,
-                "version": version,
-                "publish_year": publish_year,
-            }
+    data_lines = lines[data_start_idx:]
+    chunks = []
+    current_chunk_lines = []
+    current_size = header_size
 
-            # Update cache for this document
-            doc_cache[fname] = {"hash": pdf_hash, "text": final_text, "metadata": meta}
+    for row in data_lines:
+        row_size = len(row) + 1  # +1 for newline
 
-        # Robust splitting by Markdown headers (#, ##, ###)
-        pattern = r"(?m)^(#{1,3} .*)$"
-        parts = re.split(pattern, final_text)
+        # HARD BREAK for excessively long rows to avoid infinite loops or context overflow
+        if row_size > chunk_size:
+            # If we have existing lines, flush them first
+            if current_chunk_lines:
+                chunks.append(header_block + "\n".join(current_chunk_lines))
+                current_chunk_lines = []
+                current_size = header_size
 
-        # Chunk size limit (in characters) for splitting large sections
-        CHUNK_SIZE = 800
-        CHUNK_OVERLAP = 50
+            # Split the massive row into character chunks
+            row_start = 0
+            while row_start < len(row):
+                row_end = row_start + max(chunk_size - header_size, chunk_size // 4)
+                chunks.append(header_block + row[row_start:row_end])
+                row_start = row_end
+            continue
 
-        def split_table_by_rows(table_text, chunk_size):
-            """
-            Splits a markdown table into chunks by rows, preserving the header.
-            Returns a list of table chunk strings.
-            """
-            lines = table_text.strip().split("\n")
-            if len(lines) < 2:
-                return [table_text]
-
-            # Find header and separator
-            header_line = None
-            separator_line = None
-            data_start_idx = 0
-
-            for i, line in enumerate(lines):
-                if "|" in line:
-                    if header_line is None:
-                        header_line = line
-                    elif separator_line is None and re.match(
-                        r"^\|?[\s\-:|]+\|?$", line
-                    ):
-                        separator_line = line
-                        data_start_idx = i + 1
-                        break
-
-            if header_line is None or separator_line is None:
-                # Not a proper table, return as-is
-                return [table_text]
-
-            header_block = header_line + "\n" + separator_line + "\n"
-            header_size = len(header_block)
-
-            data_lines = lines[data_start_idx:]
-            chunks = []
+        if current_size + row_size > chunk_size and current_chunk_lines:
+            # Save current chunk
+            chunk_text = header_block + "\n".join(current_chunk_lines)
+            chunks.append(chunk_text)
             current_chunk_lines = []
             current_size = header_size
 
-            for row in data_lines:
-                row_size = len(row) + 1  # +1 for newline
-                
-                # HARD BREAK for excessively long rows to avoid infinite loops or context overflow
-                if row_size > chunk_size:
-                    # If we have existing lines, flush them first
-                    if current_chunk_lines:
-                        chunks.append(header_block + "\n".join(current_chunk_lines))
-                        current_chunk_lines = []
-                        current_size = header_size
-                    
-                    # Split the massive row into character chunks
-                    row_start = 0
-                    while row_start < len(row):
-                        row_end = row_start + (chunk_size - header_size)
-                        chunks.append(header_block + row[row_start:row_end])
-                        row_start = row_end
-                    continue
+        current_chunk_lines.append(row)
+        current_size += row_size
 
-                if current_size + row_size > chunk_size and current_chunk_lines:
-                    # Save current chunk
-                    chunk_text = header_block + "\n".join(current_chunk_lines)
-                    chunks.append(chunk_text)
-                    current_chunk_lines = []
-                    current_size = header_size
+    # Add remaining rows
+    if current_chunk_lines:
+        chunk_text = header_block + "\n".join(current_chunk_lines)
+        chunks.append(chunk_text)
 
-                current_chunk_lines.append(row)
-                current_size += row_size
-
-            # Add remaining rows
-            if current_chunk_lines:
-                chunk_text = header_block + "\n".join(current_chunk_lines)
-                chunks.append(chunk_text)
-
-            return chunks if chunks else [table_text]
-
-        def split_section_smart(text, chunk_size, chunk_overlap):
-            """
-            Splits a section intelligently:
-            - Detects markdown tables and chunks them by rows (preserving headers)
-            - Splits non-table text by character limit with overlap
-            Returns a list of text chunks.
-            """
-            if len(text) <= chunk_size:
-                return [text]
-
-            chunks = []
-
-            # Regex to find markdown tables (consecutive lines with |)
-            table_pattern = r"(\|[^\n]*\|\n(?:\|[^\n]*\|\n)*)"
-
-            # Split text into table and non-table segments
-            segments = re.split(table_pattern, text)
-
-            for segment in segments:
-                segment = segment.strip()
-                if not segment:
-                    continue
-
-                # Check if this segment is a table
-                if segment.startswith("|") and segment.count("\n") > 0:
-                    # It's a table - split by rows
-                    table_chunks = split_table_by_rows(segment, chunk_size)
-                    chunks.extend(table_chunks)
-                else:
-                    # Non-table text - split by character limit with overlap
-                    if len(segment) <= chunk_size:
-                        chunks.append(segment)
-                    else:
-                        # Simple character-based splitting with overlap
-                        start = 0
-                        while start < len(segment):
-                            end = start + chunk_size
-                            chunk = segment[start:end]
-                            chunks.append(chunk)
-                            start = end - chunk_overlap
-
-            return chunks
-
-        def add_split_docs(text, section_meta, title=None):
-            """
-            Helper to add text as Document(s).
-            Large sections are split intelligently with table-aware chunking.
-            """
-            text = text.strip()
-            if not text:
-                return
-
-            # Split the section if it's too large
-            text_chunks = split_section_smart(text, CHUNK_SIZE, CHUNK_OVERLAP)
-
-            if len(text_chunks) > 1:
-                print(
-                    f"[INFO] Section '{title or 'Preamble'}' split into {len(text_chunks)} chunks."
-                )
-
-            for i, chunk in enumerate(text_chunks):
-                d = Document(text=chunk, metadata=section_meta.copy())
-                if title:
-                    d.metadata["section_title"] = title
-                if len(text_chunks) > 1:
-                    d.metadata["chunk_index"] = i + 1
-                    d.metadata["total_chunks"] = len(text_chunks)
-                all_documents.append(d)
-
-        # 1. Handle preamble
-        add_split_docs(parts[0], meta)
-
-        # 2. Handle sections
-        for i in range(1, len(parts), 2):
-            header = parts[i]
-            body = parts[i + 1] if i + 1 < len(parts) else ""
-            title = header.strip("# ").strip()
-            add_split_docs(header + "\n" + body, meta, title=title)
-
-    # Save both caches back to disk
-    save_json_cache(DOC_CACHE_PATH, doc_cache)
-    save_json_cache(IMG_CACHE_PATH, img_cache)
-
-    return all_documents
+    return chunks if chunks else [table_text]
 
 
-def get_or_create_index(force_rebuild: bool = False) -> VectorStoreIndex:
-    Settings.llm = get_llm()
-    Settings.embed_model = get_embed_model()
-    chroma_client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-    collection_name = "enhanced_rag_collection"
+def split_section_smart(text, chunk_size, chunk_overlap):
+    """
+    Splits a section intelligently:
+    - Detects markdown tables and chunks them by rows (preserving headers)
+    - Splits non-table text by character limit with overlap
+    Returns a list of text chunks.
+    """
+    if len(text) <= chunk_size:
+        return [text]
 
-    existing_collections = [c.name for c in chroma_client.list_collections()]
-    collection_exists = collection_name in existing_collections
+    chunks = []
 
-    if collection_exists and not force_rebuild:
-        print("[INFO] Checking for new/updated documents...")
-        chroma_collection = chroma_client.get_collection(collection_name)
-        vector_store = ChromaVectorStore(chroma_collection=chroma_collection)
-        index = VectorStoreIndex.from_vector_store(vector_store)
+    # Regex to find markdown tables (consecutive lines with |)
+    table_pattern = r"(\|[^\n]*\|\n(?:\|[^\n]*\|\n)*)"
 
-        # Optimization: Only process docs that aren't indexed OR have changed
-        all_docs = load_documents_with_smart_parsing()
-        
-        # We need to know which documents are actually new.
-        # load_documents_with_smart_parsing uses doc_cache to skip hash-matched files.
-        # Here we only want to 'insert' documents that were just processed.
-        
-        # We can iterate through the newly loaded documents. 
-        # LlamaIndex nodes often have a ref_doc_id or metadata we can check.
-        # But a simpler way is to check the cache:
-        doc_cache = load_json_cache(DOC_CACHE_PATH)
-        
-        # Let's see which files were processed in THIS run but might not be in the vector store.
-        # Actually, if we use the LlamaIndex IngestionPipeline, it's safer.
-        # But for absolute efficiency, we only insert what's new.
-        
-        new_docs = []
-        # Since load_documents_with_smart_parsing already skipped cached files, 
-        # all_docs contains only documents that WERE processed this session.
-        # However, it currently returns ALL documents (including those loaded from cache).
-        # Let's tweak load_documents_with_smart_parsing to flag new docs, or just 
-        # compare with indexed metadata.
-        
-        # For simplicity, if we are NOT force_rebuilding, we check if there are 
-        # any documents that are newer than our index.
-        
-        # Actually, let's just use LlamaIndex's pipeline but without deleting the collection.
-        # The pipeline can handle incremental insertion.
-        
-        print(f"[INFO] Ingesting {len(all_docs)} documents into existing index...")
-        storage_context = StorageContext.from_defaults(vector_store=vector_store)
-        
-        pipeline = IngestionPipeline(
-            transformations=[
-                MarkdownNodeParser(),
-                TokenTextSplitter(chunk_size=512, chunk_overlap=50),
-                get_embed_model(),
-            ]
-        )
-        
-        # pipeline.run will process all documents, but LlamaIndex handles 
-        # duplication if we set the doc_id.
-        for doc in all_docs:
-            if not doc.doc_id:
-                doc.doc_id = doc.metadata.get("source_file", str(hash(doc.text)))
+    # Split text into table and non-table segments
+    segments = re.split(table_pattern, text)
 
-        # Insert only if documents are present
-        if all_docs:
-            index = VectorStoreIndex.from_documents(
-                all_docs, 
-                storage_context=storage_context,
-                show_progress=True
+    for segment in segments:
+        segment = segment.strip()
+        if not segment:
+            continue
+
+        # Check if this segment is a table
+        if segment.startswith("|") and segment.count("\n") > 0:
+            # It's a table - split by rows
+            table_chunks = split_table_by_rows(segment, chunk_size)
+            chunks.extend(table_chunks)
+        else:
+            # Non-table text - split by character limit with overlap
+            if len(segment) <= chunk_size:
+                chunks.append(segment)
+            else:
+                # Simple character-based splitting with overlap
+                start = 0
+                while start < len(segment):
+                    end = start + chunk_size
+                    chunk = segment[start:end]
+                    chunks.append(chunk)
+                    start = end - chunk_overlap
+
+    return chunks
+
+
+def chunk_document(rel_path, text):
+    """
+    Splits a document by Markdown headers, then by size.
+    IDs depend only on path, position and content, so an unchanged chunk keeps its ID.
+    """
+    # parts = [preamble, header 1, body 1, header 2, body 2, ...]
+    parts = re.split(r"(?m)^(#{1,3} .*)$", text)
+    sections = [(None, parts[0])]
+    for header, body in zip(parts[1::2], parts[2::2]):
+        sections.append((header.strip("# ").strip(), header + "\n" + body))
+
+    base_meta = build_metadata(rel_path)
+    nodes = []
+    for title, section in sections:
+        section = section.strip()
+        if not section:
+            continue
+
+        chunks = split_section_smart(section, CHUNK_SIZE, CHUNK_OVERLAP)
+        for i, chunk in enumerate(chunks):
+            meta = base_meta.copy()
+            if title:
+                meta["section_title"] = title
+            if len(chunks) > 1:
+                meta["chunk_index"] = i + 1
+                meta["total_chunks"] = len(chunks)
+
+            key = json.dumps([rel_path, len(nodes), chunk, meta], sort_keys=True)
+            node_id = hashlib.sha256(key.encode()).hexdigest()
+            nodes.append(TextNode(id_=node_id, text=chunk, metadata=meta))
+    return nodes
+
+
+def scan_files():
+    """Maps each supported file in the data directory to its modification time and size."""
+    files = {}
+    for path in sorted(DATA_DIR.rglob("*")):
+        if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES:
+            stat = path.stat()
+            files[path.relative_to(DATA_DIR).as_posix()] = (
+                stat.st_mtime_ns,
+                stat.st_size,
             )
-            print(f"[INFO] Done. Index now contains refreshed data.")
-            
+    return files
+
+
+def load_nodes(files, reparse):
+    """Loads and chunks every file. Files that cannot be read are skipped."""
+    doc_cache = {} if reparse else load_json_cache(DOC_CACHE_PATH)
+    img_cache = load_json_cache(IMG_CACHE_PATH)
+
+    nodes = []
+    for rel_path in files:
+        try:
+            text = load_text(rel_path, doc_cache, img_cache)
+        except Exception as e:
+            print(f"[WARN] Skipping {rel_path}: {e}")
+            continue
+        nodes.extend(chunk_document(rel_path, text))
+    return nodes
+
+
+def get_index(force_rebuild: bool = False) -> VectorStoreIndex:
+    """
+    Returns the index after bringing it in line with the data directory.
+
+    Only chunks missing from the index are embedded, and chunks whose file was
+    changed or removed are deleted. If no file changed since the last call, the
+    index is returned as is.
+
+    Args:
+        force_rebuild: Parse every file again and embed everything from scratch.
+    """
+    global _index, _synced_files
+
+    with _lock:
+        files = scan_files()
+        if _index is not None and files == _synced_files and not force_rebuild:
+            return _index
+
+        Settings.llm = get_llm()
+        Settings.embed_model = get_embed_model()
+
+        print(f"[INFO] Syncing index with {len(files)} file(s)...")
+        nodes = load_nodes(files, reparse=force_rebuild)
+
+        client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+        if force_rebuild and COLLECTION_NAME in [
+            c.name for c in client.list_collections()
+        ]:
+            _index = None
+            client.delete_collection(COLLECTION_NAME)
+        collection = client.get_or_create_collection(COLLECTION_NAME)
+        index = VectorStoreIndex.from_vector_store(
+            ChromaVectorStore(chroma_collection=collection)
+        )
+
+        existing = set(collection.get(include=[])["ids"])
+        stale = list(existing - {node.node_id for node in nodes})
+        missing = [node for node in nodes if node.node_id not in existing]
+        print(f"[INFO] {len(missing)} chunk(s) to add, {len(stale)} to remove.")
+
+        for i in range(0, len(missing), WRITE_BATCH):
+            index.insert_nodes(missing[i : i + WRITE_BATCH])
+            print(f"[INFO] Added {min(i + WRITE_BATCH, len(missing))}/{len(missing)}")
+        for i in range(0, len(stale), WRITE_BATCH):
+            collection.delete(ids=stale[i : i + WRITE_BATCH])
+
+        _index, _synced_files = index, files
         return index
-
-    print("[INFO] Building new index from scratch...")
-    if collection_exists:
-        chroma_client.delete_collection(collection_name)
-
-    chroma_collection = chroma_client.create_collection(collection_name)
-    vector_store = ChromaVectorStore(chroma_collection=chroma_collection)
-    storage_context = StorageContext.from_defaults(vector_store=vector_store)
-
-    documents = load_documents_with_smart_parsing()
-    
-    # Set doc_ids for consistency
-    for doc in documents:
-        if not doc.doc_id:
-            doc.doc_id = doc.metadata.get("source_file", str(hash(doc.text)))
-
-    index = VectorStoreIndex.from_documents(
-        documents,
-        storage_context=storage_context,
-        show_progress=True
-    )
-    
-    print(f"[INFO] Index saved to {CHROMA_DIR}")
-    return index
-
-
-def update_index(new_file_paths: list[str] = None):
-    """
-    Updates the existing index by rescanning the data directory.
-    If new_file_paths is provided, this function still performs a full rescan
-    to ensure index consistency, but leverages the document cache to skip
-    unchanged files.
-    """
-    Settings.embed_model = get_embed_model()
-    chroma_client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-    collection_name = "enhanced_rag_collection"
-
-    existing_collections = [c.name for c in chroma_client.list_collections()]
-
-    # If index doesn't exist, build it from scratch
-    if collection_name not in existing_collections:
-        print("[INFO] Index does not exist. Building from scratch...")
-        return get_or_create_index(force_rebuild=True)
-
-    print(
-        f"[INFO] Updating index... (New file paths provided: {len(new_file_paths) if new_file_paths else 0})"
-    )
-
-    return get_or_create_index(force_rebuild=True)

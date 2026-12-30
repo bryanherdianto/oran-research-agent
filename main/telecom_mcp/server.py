@@ -17,6 +17,9 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from webdriver_manager.chrome import ChromeDriverManager
 from mcp.server.mcpserver import MCPServer
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # Initialize MCP Server
 mcp = MCPServer("Telecom-Crawler-Server")
@@ -36,17 +39,6 @@ HEADERS = {
 # SHARED DATA DIRECTORY (Relative to this file: ../rag/data)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SHARED_DATA_DIR = os.path.abspath(os.path.join(BASE_DIR, "..", "rag", "data"))
-
-# Add the parent directory of 'main' to sys.path to allow imports like 'main.rag'
-PROJECT_ROOT = os.path.abspath(os.path.join(BASE_DIR, "..", ".."))
-if PROJECT_ROOT not in sys.path:
-    sys.path.append(PROJECT_ROOT)
-
-try:
-    from main.rag.index import update_index
-except ImportError:
-    logger.warning("Could not import main.rag.index. RAG indexing will be skipped.")
-    update_index = None
 
 
 def download_file(url, save_dir, filename=None):
@@ -111,12 +103,6 @@ def fetch_arxiv_papers(
             path = download_file(result.pdf_url, save_dir, filename)
             if path:
                 downloaded_files.append(path)
-
-        if downloaded_files and update_index:
-            logger.info(
-                f"Triggering RAG indexing for {len(downloaded_files)} ArXiv papers..."
-            )
-            update_index()
 
         return downloaded_files
     except Exception as e:
@@ -192,11 +178,6 @@ def fetch_3gpp_spec(
                         extracted_files.append(extracted_path)
 
                 logger.info(f"Extracted files for LLM: {extracted_files}")
-
-                # Trigger RAG indexing
-                if extracted_files and update_index:
-                    logger.info("Triggering RAG indexing for 3GPP spec...")
-                    update_index()
 
                 # Delete the ZIP file after successful extraction to save space
                 try:
@@ -374,10 +355,6 @@ def fetch_oran_specs(query: str = None, max_results: int = 2, save_dir: str = No
                 logger.error(f"Failed to click or download: {e}")
                 continue
 
-        if downloaded and update_index:
-            logger.info(f"Triggering RAG indexing for {len(downloaded)} O-RAN specs...")
-            update_index()
-
         if not downloaded:
             logger.warning(
                 "No O-RAN documents found. The portal structure might have changed."
@@ -450,10 +427,6 @@ def fetch_oai_docs(query=None, max_results=2, save_dir: str = None):
                 if len(downloaded) >= max_results:
                     break
 
-        if downloaded and update_index:
-            logger.info(f"Triggering RAG indexing for {len(downloaded)} OAI docs...")
-            update_index()
-
         return downloaded
 
     except Exception as e:
@@ -511,12 +484,6 @@ def fetch_openalex_papers(
                 path = download_file(oa_url, save_dir, filename)
                 if path:
                     downloaded.append(path)
-
-        if downloaded and update_index:
-            logger.info(
-                f"Triggering RAG indexing for {len(downloaded)} OpenAlex papers..."
-            )
-            update_index()
 
         return downloaded
 

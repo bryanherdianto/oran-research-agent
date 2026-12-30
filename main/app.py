@@ -4,6 +4,7 @@ import sys
 import os
 import nest_asyncio
 from agent_engine import create_agent
+from rag.index import get_index
 
 # Initialize nest_asyncio to allow nested event loops in Streamlit
 nest_asyncio.apply()
@@ -38,17 +39,10 @@ st.markdown("Powered by **Gemini**, **RAG**, and **MCP**")
 # Initialize Session State
 if "messages" not in st.session_state:
     st.session_state.messages = []
-if "rebuild_pending" not in st.session_state:
-    st.session_state.rebuild_pending = False
 
 
 @st.cache_resource
-def get_agent_instance(force_rebuild: bool = False):
-    if force_rebuild:
-        os.environ["REBUILD_INDEX"] = "true"
-    else:
-        os.environ.pop("REBUILD_INDEX", None)
-
+def get_agent_instance():
     try:
         loop = asyncio.get_event_loop()
     except RuntimeError:
@@ -61,12 +55,7 @@ def get_agent_instance(force_rebuild: bool = False):
 
 with st.spinner("Initializing Agent and Tools..."):
     try:
-        # Check if we should force rebuild based on a session state flag
-        if st.session_state.get("rebuild_pending", False):
-            agent = get_agent_instance(force_rebuild=True)
-            st.session_state["rebuild_pending"] = False
-        else:
-            agent = get_agent_instance(force_rebuild=False)
+        agent = get_agent_instance()
     except Exception as e:
         st.error(f"Failed to initialize agent: {e}")
         st.stop()
@@ -96,27 +85,24 @@ with st.sidebar:
         upload_dir = os.path.join(current_dir, "rag", "data")
         os.makedirs(upload_dir, exist_ok=True)
 
-        new_files_added = False
         for uploaded_file in uploaded_files:
             file_path = os.path.join(upload_dir, uploaded_file.name)
             if not os.path.exists(file_path):
                 with open(file_path, "wb") as f:
                     f.write(uploaded_file.getbuffer())
-                st.toast(f"Saved {uploaded_file.name}")
-                new_files_added = True
-
-        if new_files_added:
-            st.info("New files detected. Rebuilding index...")
-            st.session_state["rebuild_pending"] = True
-            get_agent_instance.clear()
-            st.rerun()
+                st.toast(
+                    f"Saved {uploaded_file.name}. It will be indexed on your next question."
+                )
     st.divider()
 
     st.subheader("System Actions")
     if st.button("Force Rebuild Index", use_container_width=True):
-        st.session_state["rebuild_pending"] = True
-        get_agent_instance.clear()
-        st.rerun()
+        with st.spinner("Rebuilding index..."):
+            try:
+                get_index(force_rebuild=True)
+                st.success("Index rebuilt.")
+            except Exception as e:
+                st.error(f"Failed to rebuild index: {e}")
 
     if st.button("Clear Chat History", use_container_width=True):
         st.session_state.messages = []
