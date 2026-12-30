@@ -6,7 +6,6 @@ import hashlib
 from pathlib import Path
 import chromadb
 import pymupdf4llm
-import ollama
 from llama_index.core import VectorStoreIndex, Settings, StorageContext, Document
 from llama_index.core.node_parser import MarkdownNodeParser, TokenTextSplitter
 from llama_index.core.ingestion import IngestionPipeline
@@ -14,11 +13,7 @@ from llama_index.vector_stores.chroma import ChromaVectorStore
 import docx2txt
 
 # Relative import for package structure
-from .llm import get_llm, get_embed_model
-
-# Global Settings for local execution
-Settings.llm = get_llm()
-Settings.embed_model = get_embed_model()
+from .llm import describe_image, get_embed_model, get_llm
 
 # Directory paths
 SCRIPT_DIR = Path(__file__).parent
@@ -58,7 +53,7 @@ def save_json_cache(path, data):
 
 def get_image_description(image_path, img_cache):
     """
-    Uses local Moondream model to caption diagrams/charts, with hashing cache.
+    Uses Gemini to caption diagrams/charts, with hashing cache.
     """
     img_hash = get_file_hash(image_path)
 
@@ -67,18 +62,11 @@ def get_image_description(image_path, img_cache):
         return img_cache[img_hash]
 
     try:
-        print(f"    - Calling Moondream for: {Path(image_path).name}...")
-        response = ollama.chat(
-            model="moondream",
-            messages=[
-                {
-                    "role": "user",
-                    "content": "Describe this technical diagram in detail. If it is a table or chart, transcribe the data.",
-                    "images": [image_path],
-                }
-            ],
+        print(f"    - Captioning with Gemini: {Path(image_path).name}...")
+        description = describe_image(
+            image_path,
+            "Describe this technical diagram in detail. If it is a table or chart, transcribe the data.",
         )
-        description = response["message"]["content"]
         img_cache[img_hash] = description
         return description
     except Exception as e:
@@ -88,7 +76,7 @@ def get_image_description(image_path, img_cache):
 
 def load_documents_with_smart_parsing():
     """
-    Loads PDFs using pymupdf4llm for Tables and Moondream for Images,
+    Loads PDFs using pymupdf4llm for Tables and Gemini for Images,
     skipping already processed documents.
     """
     all_documents = []
@@ -389,6 +377,7 @@ def load_documents_with_smart_parsing():
 
 
 def get_or_create_index(force_rebuild: bool = False) -> VectorStoreIndex:
+    Settings.llm = get_llm()
     Settings.embed_model = get_embed_model()
     chroma_client = chromadb.PersistentClient(path=str(CHROMA_DIR))
     collection_name = "enhanced_rag_collection"

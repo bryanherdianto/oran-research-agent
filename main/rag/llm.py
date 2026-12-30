@@ -1,42 +1,46 @@
-from llama_index.llms.ollama import Ollama
-from llama_index.embeddings.ollama import OllamaEmbedding
-from dotenv import load_dotenv
 import os
+
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+from llama_index.embeddings.google_genai import GoogleGenAIEmbedding
+from llama_index.llms.google_genai import GoogleGenAI
 
 # Load environment variables
 load_dotenv()
 
-# Define your GCE VM address
-GCE_OLLAMA_URL = os.getenv("OLLAMA_BASE_URL")
+LLM_MODEL = os.getenv("GEMINI_MODEL") or "gemini-3.8-flash"
+EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL") or "gemini-embedding-001"
+
+
+def _get_api_key() -> str:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not set. Copy .env.example to .env.")
+    return api_key
 
 
 def get_llm():
-    """
-    Returns a local Llama 3.1 8B or GCE Mistral Small 3.2 24B LLM running via Ollama.
-    """
-    # return Ollama(
-    #     model="llama3.1:8b",
-    #     request_timeout=600.0,
-    #     temperature=0.1,
-    #     context_window=8192,
-    # )
-
-    return Ollama(
-        model="mistral-small3.2",
-        base_url=GCE_OLLAMA_URL,
-        request_timeout=600.0,
-        temperature=0.1,
-        context_window=32000,
-    )
+    """Returns the Gemini model used for agent reasoning and answer synthesis."""
+    return GoogleGenAI(model=LLM_MODEL, api_key=_get_api_key())
 
 
 def get_embed_model():
-    """
-    Returns a local nomic-embed-text embedding model via Ollama.
-    """
-    return OllamaEmbedding(
-        model_name="nomic-embed-text:latest",
-        base_url="http://localhost:11434",
-        request_timeout=90.0,
-        embed_batch_size=1,
+    """Returns the Gemini embedding model used to index and query documents."""
+    return GoogleGenAIEmbedding(
+        model_name=EMBED_MODEL,
+        api_key=_get_api_key(),
+        embed_batch_size=100,
     )
+
+
+def describe_image(image_path: str, prompt: str) -> str:
+    """Sends a PNG and a prompt to Gemini and returns the text response."""
+    with open(image_path, "rb") as f:
+        image = types.Part.from_bytes(data=f.read(), mime_type="image/png")
+
+    client = genai.Client(api_key=_get_api_key())
+    response = client.models.generate_content(model=LLM_MODEL, contents=[image, prompt])
+    if not response.text:
+        raise ValueError("Gemini returned no text for this image.")
+    return response.text

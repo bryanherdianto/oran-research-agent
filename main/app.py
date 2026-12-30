@@ -33,7 +33,7 @@ st.markdown(
 )
 
 st.title("📡 6G/O-RAN Researcher Agent")
-st.markdown("Powered by **Ollama**, **RAG**, and **MCP**")
+st.markdown("Powered by **Gemini**, **RAG**, and **MCP**")
 
 # Initialize Session State
 if "messages" not in st.session_state:

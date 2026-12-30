@@ -1,0 +1,26 @@
+# App
+streamlit
+nest-asyncio
+python-dotenv
+
+# LlamaIndex and Gemini
+llama-index-core>=0.14,<0.15
+llama-index-llms-google-genai>=0.12
+llama-index-embeddings-google-genai>=0.7
+llama-index-vector-stores-chroma>=0.7
+llama-index-tools-mcp>=0.7
+google-genai>=2,<3
+
+# Document parsing and vector store
+chromadb>=1.5,<2
+pymupdf4llm
+docx2txt
+
+# MCP server and crawlers
+mcp>=2,<3
+arxiv
+pyalex
+requests
+beautifulsoup4
+selenium
+webdriver-manager
