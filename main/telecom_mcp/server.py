@@ -16,10 +16,10 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from webdriver_manager.chrome import ChromeDriverManager
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-# Initialize FastMCP Server
-mcp = FastMCP("Telecom-Crawler-Server")
+# Initialize MCP Server
+mcp = MCPServer("Telecom-Crawler-Server")
 
 # Configure logging
 logging.basicConfig(
@@ -481,7 +481,7 @@ def fetch_openalex_papers(
         f"--- Fetching {organization if organization else ''} papers for '{query}' via OpenAlex ---"
     )
 
-    pyalex.config.email = "you@example.com"
+    pyalex.config.email = os.getenv("OPENALEX_EMAIL")
 
     downloaded = []
 
