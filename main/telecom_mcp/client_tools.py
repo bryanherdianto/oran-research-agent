@@ -35,7 +35,10 @@ async def get_mcp_tools():
     # 2. Singleton Initialization with concurrency safety
     if _MCP_CLIENT is None:
         print("[INFO] Starting new MCP server process...")
-        _MCP_CLIENT = BasicMCPClient(sys.executable, args=[mcp_path], env=os.environ.copy())
+        # Crawlers can take minutes, so allow more than the default 30 seconds
+        _MCP_CLIENT = BasicMCPClient(
+            sys.executable, args=[mcp_path], env=os.environ.copy(), timeout=300
+        )
 
     mcp_spec = McpToolSpec(client=_MCP_CLIENT)
 
