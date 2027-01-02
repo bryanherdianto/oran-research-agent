@@ -1,3 +1,4 @@
+import functools
 import os
 
 from dotenv import load_dotenv
@@ -34,13 +35,23 @@ def get_embed_model():
     )
 
 
+@functools.cache
+def _get_client() -> genai.Client:
+    # Retry server errors only. Retrying a quota error (429) would use up more quota.
+    retry = types.HttpRetryOptions(attempts=3, http_status_codes=[500, 502, 503, 504])
+    return genai.Client(
+        api_key=_get_api_key(), http_options=types.HttpOptions(retry_options=retry)
+    )
+
+
 def describe_image(image_path: str, prompt: str) -> str:
     """Sends a PNG and a prompt to Gemini and returns the text response."""
     with open(image_path, "rb") as f:
         image = types.Part.from_bytes(data=f.read(), mime_type="image/png")
 
-    client = genai.Client(api_key=_get_api_key())
-    response = client.models.generate_content(model=LLM_MODEL, contents=[image, prompt])
+    response = _get_client().models.generate_content(
+        model=LLM_MODEL, contents=[image, prompt]
+    )
     if not response.text:
         raise ValueError("Gemini returned no text for this image.")
     return response.text

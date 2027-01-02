@@ -4,16 +4,19 @@ import os
 import re
 import shutil
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import chromadb
 import docx2txt
+import pymupdf
 import pymupdf4llm
 from llama_index.core import Settings, VectorStoreIndex
 from llama_index.core.schema import TextNode
 from llama_index.vector_stores.chroma import ChromaVectorStore
 
-# Relative import for package structure
+# Relative imports for package structure
+from .job import IndexingStopped, get_job
 from .llm import EMBED_MODEL, describe_image, get_embed_model, get_llm
 
 # Directory paths
@@ -37,7 +40,15 @@ CHUNK_SIZE = 800
 CHUNK_OVERLAP = 50
 
 # Chunks written per step, so an interrupted build resumes close to where it stopped
-WRITE_BATCH = 500
+WRITE_BATCH = 100
+
+# PDF pages are rendered at 150 dpi, so this is about 17 mm
+MIN_IMAGE_PX = 100
+CAPTION_WORKERS = 6
+CAPTION_PROMPT = (
+    "Describe this technical diagram in detail. "
+    "If it is a table or chart, transcribe the data."
+)
 
 # One collection per embedding model, because their vectors are not comparable
 COLLECTION_NAME = "docs-" + re.sub(r"[^a-zA-Z0-9]+", "-", EMBED_MODEL).strip("-")
@@ -64,35 +75,61 @@ def load_json_cache(path):
 
 
 def save_json_cache(path, data):
-    with open(path, "w", encoding="utf-8") as f:
+    # Write to a temporary file first, so quitting midway cannot corrupt the cache
+    temp_path = f"{path}.tmp"
+    with open(temp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+    os.replace(temp_path, path)
 
 
-def get_image_description(image_path, img_cache):
+def caption_images(image_paths, img_cache, doc_name, job):
     """
-    Uses Gemini to caption diagrams/charts, with hashing cache.
+    Captions diagrams with Gemini, several at a time, and returns {path: caption}.
+    Each caption is cached as it arrives, so stopping early loses none of them.
     """
-    img_hash = get_file_hash(image_path)
+    hashes = {path: get_file_hash(path) for path in image_paths}
+    # An image that appears more than once is only captioned once
+    pending = {
+        img_hash: path for path, img_hash in hashes.items() if img_hash not in img_cache
+    }
 
-    if img_hash in img_cache:
-        print(f"    - Using cached description for: {Path(image_path).name}")
-        return img_cache[img_hash]
-
+    pool = ThreadPoolExecutor(max_workers=CAPTION_WORKERS)
     try:
-        print(f"    - Captioning with Gemini: {Path(image_path).name}...")
-        description = describe_image(
-            image_path,
-            "Describe this technical diagram in detail. If it is a table or chart, transcribe the data.",
-        )
-        img_cache[img_hash] = description
-        return description
-    except Exception as e:
-        print(f"[WARN] Failed to caption {image_path}: {e}")
-        return "Image processing failed."
+        futures = {
+            pool.submit(describe_image, str(path), CAPTION_PROMPT): img_hash
+            for img_hash, path in pending.items()
+        }
+        if futures:
+            job.report(f"Captioning {len(futures)} image(s) in {doc_name}")
+        for done, future in enumerate(as_completed(futures), start=1):
+            try:
+                img_cache[futures[future]] = future.result()
+                save_json_cache(IMG_CACHE_PATH, img_cache)
+            except Exception as e:
+                print(f"[WARN] Failed to caption an image in {doc_name}: {e}")
+                if getattr(e, "code", None) == 429:
+                    job.caption_images = False
+                    job.report("Gemini quota reached, continuing without captions")
+                    break
+            job.report(f"Captioned image {done} of {len(futures)} in {doc_name}")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    return {
+        path: img_cache[img_hash]
+        for path, img_hash in hashes.items()
+        if img_hash in img_cache
+    }
 
 
-def parse_pdf(file_path, rel_path, img_cache):
-    """Converts a PDF to Markdown and replaces its images with text descriptions."""
+def is_diagram(image_path):
+    """Filters by size. Small images are mostly equations, too many to caption one by one."""
+    image = pymupdf.Pixmap(str(image_path))
+    return min(image.width, image.height) >= MIN_IMAGE_PX
+
+
+def parse_pdf(file_path, rel_path, img_cache, job):
+    """Converts a PDF to Markdown. Images become captions if the job asks for them."""
     doc_img_dir = IMG_DIR / re.sub(r"[^\w-]", "_", rel_path)
     if doc_img_dir.exists():
         shutil.rmtree(doc_img_dir)
@@ -105,20 +142,24 @@ def parse_pdf(file_path, rel_path, img_cache):
         image_format="png",
     )
 
-    for img_link in re.findall(r"!\[.*?\]\((.*?)\)", text):
-        img_path = doc_img_dir / Path(img_link).name
-        if not img_path.exists():
-            continue
+    job.check()
 
-        # Option to skip images for faster ingestion
-        if os.environ.get("SKIP_IMAGES", "false").lower() == "true":
-            description = "Image description skipped (Fast Mode)."
-        else:
-            description = get_image_description(str(img_path), img_cache)
+    links = {
+        link: doc_img_dir / Path(link).name
+        for link in re.findall(r"!\[.*?\]\((.*?)\)", text)
+    }
+    links = {link: path for link, path in links.items() if path.exists()}
+    diagrams = [path for path in links.values() if is_diagram(path)]
 
-        replacement = f"\n**[IMAGE DIAGRAM: {description}]**\n"
-        text = text.replace(f"![]({img_link})", replacement)
-        text = text.replace(f"![Image]({img_link})", replacement)
+    captions = {}
+    if job.caption_images:
+        captions = caption_images(diagrams, img_cache, file_path.name, job)
+
+    for link, path in links.items():
+        caption = captions.get(path)
+        replacement = f"\n**[IMAGE DIAGRAM: {caption}]**\n" if caption else ""
+        text = text.replace(f"![]({link})", replacement)
+        text = text.replace(f"![Image]({link})", replacement)
 
     return text
 
@@ -168,7 +209,7 @@ def build_metadata(rel_path):
     }
 
 
-def load_text(rel_path, doc_cache, img_cache):
+def load_text(rel_path, doc_cache, img_cache, job, position):
     """Returns a document's text, parsing it only if it is new or has changed."""
     file_path = DATA_DIR / rel_path
     file_hash = get_file_hash(file_path)
@@ -177,10 +218,10 @@ def load_text(rel_path, doc_cache, img_cache):
     if cached and cached["hash"] == file_hash:
         return cached["text"]
 
-    print(f"  - Processing new or changed: {rel_path}")
+    job.report(f"Reading {file_path.name} ({position})")
     suffix = file_path.suffix.lower()
     if suffix == ".pdf":
-        text = parse_pdf(file_path, rel_path, img_cache)
+        text = parse_pdf(file_path, rel_path, img_cache, job)
     elif suffix == ".docx":
         text = docx2txt.process(str(file_path))
     else:
@@ -188,7 +229,6 @@ def load_text(rel_path, doc_cache, img_cache):
 
     doc_cache[rel_path] = {"hash": file_hash, "text": text}
     save_json_cache(DOC_CACHE_PATH, doc_cache)
-    save_json_cache(IMG_CACHE_PATH, img_cache)
     return text
 
 
@@ -356,15 +396,18 @@ def scan_files():
     return files
 
 
-def load_nodes(files, reparse):
+def load_nodes(files, reparse, job):
     """Loads and chunks every file. Files that cannot be read are skipped."""
     doc_cache = {} if reparse else load_json_cache(DOC_CACHE_PATH)
     img_cache = load_json_cache(IMG_CACHE_PATH)
 
     nodes = []
-    for rel_path in files:
+    for number, rel_path in enumerate(files, start=1):
         try:
-            text = load_text(rel_path, doc_cache, img_cache)
+            position = f"{number} of {len(files)}"
+            text = load_text(rel_path, doc_cache, img_cache, job, position)
+        except IndexingStopped:
+            raise
         except Exception as e:
             print(f"[WARN] Skipping {rel_path}: {e}")
             continue
@@ -378,14 +421,16 @@ def get_index(force_rebuild: bool = False) -> VectorStoreIndex:
 
     Only chunks missing from the index are embedded, and chunks whose file was
     changed or removed are deleted. If no file changed since the last call, the
-    index is returned as is.
+    index is returned as is. Progress and cancellation go through the current job.
 
     Args:
         force_rebuild: Parse every file again and embed everything from scratch.
     """
     global _index, _synced_files
+    job = get_job()
 
     with _lock:
+        job.check()
         files = scan_files()
         if _index is not None and files == _synced_files and not force_rebuild:
             return _index
@@ -394,7 +439,7 @@ def get_index(force_rebuild: bool = False) -> VectorStoreIndex:
         Settings.embed_model = get_embed_model()
 
         print(f"[INFO] Syncing index with {len(files)} file(s)...")
-        nodes = load_nodes(files, reparse=force_rebuild)
+        nodes = load_nodes(files, force_rebuild, job)
 
         client = chromadb.PersistentClient(path=str(CHROMA_DIR))
         if force_rebuild and COLLECTION_NAME in [
@@ -413,8 +458,8 @@ def get_index(force_rebuild: bool = False) -> VectorStoreIndex:
         print(f"[INFO] {len(missing)} chunk(s) to add, {len(stale)} to remove.")
 
         for i in range(0, len(missing), WRITE_BATCH):
+            job.report(f"Indexing chunk {i + 1} of {len(missing)}")
             index.insert_nodes(missing[i : i + WRITE_BATCH])
-            print(f"[INFO] Added {min(i + WRITE_BATCH, len(missing))}/{len(missing)}")
         for i in range(0, len(stale), WRITE_BATCH):
             collection.delete(ids=stale[i : i + WRITE_BATCH])
 
