@@ -69,16 +69,22 @@ export async function rebuildIndex(captionImages: boolean): Promise<void> {
   });
 }
 
-/** Sends a question and yields the agent's steps, then its answer or an error. */
+export interface Exchange {
+  question: string;
+  answer: string;
+}
+
+/** Sends a question with the chat so far, and yields the agent's steps, then its answer or an error. */
 export async function* askAgent(
   message: string,
+  history: Exchange[],
   captionImages: boolean,
   signal: AbortSignal,
 ): AsyncGenerator<ChatEvent> {
   const response = await request("/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, caption_images: captionImages }),
+    body: JSON.stringify({ message, history, caption_images: captionImages }),
     signal,
   });
   const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();

@@ -52,8 +52,8 @@ export function Composer(props: ComposerProps) {
         )}
       </div>
       <p id="question-hint" className="hint">
-        Earlier questions are not remembered, so include any context you need. Check
-        answers against the source.
+        The agent remembers your last five answered questions until you start a new chat.
+        Check answers against the source.
       </p>
     </form>
   );

@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from llama_index.core.agent.workflow import ToolCall, ToolCallResult
+from llama_index.core.llms import ChatMessage
 from mcp.types import CallToolResult
 from pydantic import BaseModel, Field
 
@@ -31,6 +32,9 @@ WEB_DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
 # Tool output is shown as a preview, not in full
 OUTPUT_PREVIEW_CHARS = 1200
 
+# Earlier exchanges are sent to Gemini with every question, so each one costs tokens
+MAX_HISTORY = 5
+
 app = FastAPI(title="O-RAN Research Agent")
 
 _agent = None
@@ -38,8 +42,14 @@ _agent_lock = asyncio.Lock()
 _background_tasks = set()
 
 
+class Exchange(BaseModel):
+    question: str
+    answer: str
+
+
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=8000)
+    history: list[Exchange] = []
     caption_images: bool = False
 
 
@@ -138,7 +148,7 @@ def read_tool_output(tool_output):
     return text[:OUTPUT_PREVIEW_CHARS], failed or text.startswith("Error")
 
 
-async def run_agent(message: str, caption_images: bool):
+async def run_agent(message: str, history: list[Exchange], caption_images: bool):
     """
     Yields one JSON object per line: tool calls, indexing progress and tool results,
     then an answer or error.
@@ -154,13 +164,21 @@ async def run_agent(message: str, caption_images: bool):
     handler = None
     step_ids = itertools.count(1)
     running_steps = []
+    chat_history = [
+        ChatMessage(role=role, content=content)
+        for exchange in history[-MAX_HISTORY:]
+        for role, content in (
+            ("user", exchange.question),
+            ("assistant", exchange.answer),
+        )
+    ]
 
     async def run():
         nonlocal handler
         current_job.set(job)
         try:
             agent = await get_agent()
-            handler = agent.run(user_msg=message)
+            handler = agent.run(user_msg=message, chat_history=chat_history)
             async for event in handler.stream_events():
                 # ToolCallResult is checked first in case it ever subclasses ToolCall
                 if isinstance(event, ToolCallResult):
@@ -216,7 +234,7 @@ async def run_agent(message: str, caption_images: bool):
 @app.post("/api/chat")
 async def chat(request: ChatRequest):
     return StreamingResponse(
-        run_agent(request.message, request.caption_images),
+        run_agent(request.message, request.history, request.caption_images),
         media_type="application/x-ndjson",
     )
 

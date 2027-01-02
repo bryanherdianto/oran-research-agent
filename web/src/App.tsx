@@ -18,6 +18,9 @@ const EXAMPLES = [
   "Which documents in my library describe the E2 interface?",
 ];
 
+// The server keeps to the same limit, because each exchange costs tokens again
+const MAX_HISTORY = 5;
+
 const WIDE_SCREEN = "(min-width: 900px)";
 
 function useWideScreen(): boolean {
@@ -126,9 +129,14 @@ export function App() {
     const update = (change: (turn: TurnData) => TurnData) =>
       setTurns((all) => all.map((turn) => (turn.id === id ? change(turn) : turn)));
 
+    const history = turns
+      .flatMap(({ question, answer }) => (answer ? [{ question, answer }] : []))
+      .slice(-MAX_HISTORY);
+
     setTurns((all) => [...all, { id, question, steps: [], state: "running" }]);
     try {
-      for await (const event of askAgent(question, captionImages, controller.signal)) {
+      const events = askAgent(question, history, captionImages, controller.signal);
+      for await (const event of events) {
         update((turn) => applyEvent(turn, event));
         if (event.type === "tool_result") void loadDocuments();
       }

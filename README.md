@@ -80,7 +80,6 @@ To work on the interface with live reload, leave the server running, run `npm ru
 
 The library starts empty. Ask the agent to fetch documents, or upload your own from the library panel. Either way they are saved in `main/rag/data/` and indexed on your next question.
 
-> [!NOTE]
 > Embedding uses paid API quota, and full specifications can be large. 3GPP TS 38.331 alone produces about 6,400 chunks.
 
 ## Configuration
@@ -134,7 +133,7 @@ DESIGN.md                Visual design reference for the interface
 
 ## Known limitations
 
-- **Each question stands alone.** Earlier messages stay on screen but are not sent to the agent.
+- **Short chat memory.** The agent sees the last five answered questions in the current chat, but not the search results behind them. A new chat or a page reload clears it.
 - **Equations are mostly not searchable.** PDF equations are often extracted as images, and the small ones are left out of the index. The text around them is kept.
 - **Crawlers depend on external sites.** Changes to the 3GPP or O-RAN pages can break them.
 - **Answers can be wrong.** Check them against the source document before relying on them.
