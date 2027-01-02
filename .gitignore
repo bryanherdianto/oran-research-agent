@@ -24,3 +24,7 @@ main/rag/extracted_images/
 
 # Uploaded and downloaded documents
 main/rag/data/*
+
+# Frontend
+node_modules/
+web/dist/

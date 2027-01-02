@@ -1,6 +1,7 @@
-# App
-streamlit
-nest-asyncio
+# API
+fastapi
+uvicorn
+python-multipart
 python-dotenv
 
 # LlamaIndex and Gemini
