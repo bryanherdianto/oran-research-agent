@@ -1,6 +1,7 @@
 """HTTP API for the chat interface. Serves the built frontend when web/dist exists."""
 
 import asyncio
+import itertools
 import json
 import os
 import shutil
@@ -151,6 +152,8 @@ async def run_agent(message: str, caption_images: bool):
 
     job = IndexJob(report_progress, caption_images)
     handler = None
+    step_ids = itertools.count(1)
+    running_steps = []
 
     async def run():
         nonlocal handler
@@ -162,19 +165,29 @@ async def run_agent(message: str, caption_images: bool):
                 # ToolCallResult is checked first in case it ever subclasses ToolCall
                 if isinstance(event, ToolCallResult):
                     output, failed = read_tool_output(event.tool_output)
+                    step = next(
+                        step
+                        for step in running_steps
+                        if step[1:] == (event.tool_id, event.tool_kwargs)
+                    )
+                    running_steps.remove(step)
                     await events.put(
                         {
                             "type": "tool_result",
-                            "id": event.tool_id,
+                            "id": step[0],
                             "output": output,
                             "failed": failed,
                         }
                     )
                 elif isinstance(event, ToolCall):
+                    # The tool ID is only the tool's name if Gemini sends no call ID,
+                    # so it can repeat within one answer
+                    step_id = f"step-{next(step_ids)}"
+                    running_steps.append((step_id, event.tool_id, event.tool_kwargs))
                     await events.put(
                         {
                             "type": "tool_call",
-                            "id": event.tool_id,
+                            "id": step_id,
                             "name": event.tool_name,
                             "args": event.tool_kwargs,
                         }

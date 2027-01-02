@@ -4,7 +4,7 @@ A chat agent for telecom literature review. Ask it about O-RAN, 3GPP or 6G topic
 
 It combines four pieces:
 
-- **A ReAct agent** (LlamaIndex) running on Google Gemini, which decides when to search the library and when to fetch something new.
+- **A tool-calling agent** (LlamaIndex) running on Google Gemini, which decides when to search the library and when to fetch something new.
 - **A RAG pipeline** that parses PDF, DOCX and Markdown files, can caption diagrams with Gemini, and stores embeddings in ChromaDB.
 - **An MCP server** that exposes five document crawlers as tools.
 - **A React and TypeScript chat interface**, backed by a small FastAPI server.
@@ -15,7 +15,7 @@ It combines four pieces:
 flowchart LR
     User([User]) <--> UI[React chat]
     UI <--> API[FastAPI server]
-    API <--> Agent[ReAct agent]
+    API <--> Agent[LlamaIndex agent]
     Agent <--> Gemini[Gemini API]
     Agent -->|question| RAG[RAG query tool]
     Agent -->|fetch| MCP[MCP server]
