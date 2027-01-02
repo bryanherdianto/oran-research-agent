@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import requests
 import arxiv
@@ -72,12 +73,24 @@ def download_file(url, save_dir, filename=None):
         return None
 
 
+def require_all_words(query):
+    """ArXiv matches any word by default, which returns unrelated papers."""
+    if re.search(r"\b(AND|OR|ANDNOT)\b|\w:|\"", query):
+        return query  # Already uses ArXiv's query syntax
+    return " AND ".join(f"all:{word}" for word in re.findall(r"[\w.-]+", query))
+
+
 @mcp.tool()
 def fetch_arxiv_papers(
-    query: str = "O-RAN", max_results: int = 2, save_dir: str = None
+    query: str = "O-RAN",
+    max_results: int = 2,
+    latest: bool = False,
+    save_dir: str = None,
 ):
     """
-    Fetches latest papers from ArXiv using the official API.
+    Fetches papers from ArXiv using the official API, best match first.
+    Use 2 to 4 specific keywords: a paper must contain all of them.
+    Set latest to true only if the user asks for the latest or newest papers.
     """
     if save_dir is None:
         save_dir = os.path.join(SHARED_DATA_DIR, "arxiv")
@@ -88,13 +101,21 @@ def fetch_arxiv_papers(
         # Construct client
         client = arxiv.Client()
         search = arxiv.Search(
-            query=query,
+            query=require_all_words(query),
             max_results=max_results,
-            sort_by=arxiv.SortCriterion.SubmittedDate,
+            sort_by=(
+                arxiv.SortCriterion.SubmittedDate
+                if latest
+                else arxiv.SortCriterion.Relevance
+            ),
         )
 
+        results = list(client.results(search))
+        if not results:
+            return "No ArXiv papers contain all of these words. Try fewer keywords."
+
         downloaded_files = []
-        for result in client.results(search):
+        for result in results:
             title = result.title.replace("/", "-").replace(
                 ":", "-"
             )  # Sanitize filename
