@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
+import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 import { describeArgs, stepLabel, type StepState } from "./tools";
 
 export interface Step {
@@ -33,6 +35,12 @@ const markdownComponents: Components = {
       <table>{children}</table>
     </div>
   ),
+  span: ({ node, ...props }) =>
+    props.className === "katex-display" ? (
+      <span {...props} tabIndex={0} role="region" aria-label="Equation" />
+    ) : (
+      <span {...props} />
+    ),
 };
 
 const HEADING_TAGS = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
@@ -115,7 +123,8 @@ export function Turn({ turn, canRetry, onRetry }: TurnProps) {
       {turn.answer !== undefined && (
         <div className="answer">
           <Markdown
-            remarkPlugins={[remarkGfm]}
+            remarkPlugins={[remarkGfm, remarkMath]}
+            rehypePlugins={[[rehypeKatex, { errorColor: "var(--error-text)" }]]}
             components={{ ...markdownComponents, ...headingComponents(turn.answer) }}
             disallowedElements={["img"]}
           >

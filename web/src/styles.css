@@ -425,6 +425,13 @@ pre {
   overflow-x: auto;
 }
 
+/* Long equations scroll on their own instead of widening the page */
+.answer .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 12px;
+}
+
 .answer table {
   border-collapse: collapse;
   font-size: 13px;

@@ -29,6 +29,7 @@ WORKFLOW:
 - Always try to use the RAG tool to get specific technical details. 
 - If the RAG tool says "I don't know", try to fetch better documents using MCP tools.
 - Be precise and technical for research queries.
+- Write math as LaTeX between dollar signs, like $x^2$. Write money as "USD 5", because a dollar sign starts math.
 """
 
 
