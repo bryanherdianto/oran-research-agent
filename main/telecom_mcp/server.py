@@ -3,8 +3,7 @@ import re
 import sys
 import requests
 import arxiv
-import pyalex
-from pyalex import Works
+from pyalex import Publishers, Works
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
 import logging
@@ -18,9 +17,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from webdriver_manager.chrome import ChromeDriverManager
 from mcp.server.mcpserver import MCPServer
-from dotenv import load_dotenv
 
-load_dotenv()
 
 # Initialize MCP Server
 mcp = MCPServer("Telecom-Crawler-Server")
@@ -61,7 +58,7 @@ def download_file(url, save_dir, filename=None):
 
     try:
         logger.info(f"Downloading: {url}")
-        with requests.get(url, headers=HEADERS, stream=True) as r:
+        with requests.get(url, headers=HEADERS, stream=True, timeout=30) as r:
             r.raise_for_status()
             with open(local_path, "wb") as f:
                 for chunk in r.iter_content(chunk_size=8192):
@@ -71,6 +68,34 @@ def download_file(url, save_dir, filename=None):
     except Exception as e:
         logger.error(f"Failed to download {url}: {e}")
         return None
+
+
+def titled_filename(prefix, title, suffix=".pdf"):
+    """Builds a filename with the full title, minus characters that are unsafe in paths."""
+    title = re.sub(r'[<>:"/\\|?*#\x00-\x1f]+', "-", title)
+    title = " ".join(title.split())
+    # Filenames are limited to 255 bytes, which only extremely long titles reach
+    title = title.encode()[:200].decode(errors="ignore").strip()
+    return f"{prefix}_{title}{suffix}"
+
+
+def remote_suffix(url):
+    """Returns the file type a download link announces, without downloading the file."""
+    with requests.get(url, headers=HEADERS, stream=True, timeout=30) as r:
+        r.raise_for_status()
+        header = r.headers.get("Content-Disposition", "")
+    match = re.search(r'filename="?[^;"]+(\.\w+)"?(;|$)', header)
+    return match.group(1).lower() if match else ".pdf"
+
+
+def find_publisher_id(name):
+    """OpenAlex filters papers by publisher ID, so this looks up the ID for a name."""
+    matches = Publishers().search(name).get()
+    if not matches:
+        return None
+    # "IEEE" also matches its societies. The last ID in a lineage is the parent publisher.
+    largest = max(matches, key=lambda publisher: publisher["works_count"])
+    return largest["lineage"][-1].split("/")[-1]
 
 
 def require_all_words(query):
@@ -116,10 +141,7 @@ def fetch_arxiv_papers(
 
         downloaded_files = []
         for result in results:
-            title = result.title.replace("/", "-").replace(
-                ":", "-"
-            )  # Sanitize filename
-            filename = f"{result.entry_id.split('/')[-1]}_{title[:30]}.pdf"
+            filename = titled_filename(result.entry_id.split("/")[-1], result.title)
 
             path = download_file(result.pdf_url, save_dir, filename)
             if path:
@@ -289,14 +311,13 @@ def fetch_oran_specs(query: str = None, max_results: int = 2, save_dir: str = No
             if len(cells) < 3:
                 continue
 
-            # Extract Spec ID and Version to avoid duplicates and redundant downloads
-            spec_id = cells[0].text.strip()
-            version = cells[2].text.strip()
-            spec_key = f"{spec_id}_{version}".lower()
+            # The first cell holds the title, then the spec ID, which includes the version
+            title, _, spec_id = cells[0].text.strip().partition("\n")
+            spec_id = spec_id.strip() or title
 
-            if spec_key in processed_keys:
+            if spec_id in processed_keys:
                 continue
-            processed_keys.add(spec_key)
+            processed_keys.add(spec_id)
 
             # Extract full text of the row to check against the query
             row_text = row.text.lower()
@@ -315,12 +336,9 @@ def fetch_oran_specs(query: str = None, max_results: int = 2, save_dir: str = No
             # Check if file already exists in directory to avoid redundant downloads
             found_locally = False
             for existing_file in os.listdir(abs_save_dir):
-                if (
-                    spec_id.lower() in existing_file.lower()
-                    and version.lower() in existing_file.lower()
-                ):
+                if spec_id.lower() in existing_file.lower():
                     logger.info(
-                        f"O-RAN Spec {spec_id} {version} already exists: {existing_file}"
+                        f"O-RAN Spec {spec_id} already exists: {existing_file}"
                     )
                     local_path = os.path.join(abs_save_dir, existing_file)
                     downloaded.append(local_path)
@@ -339,7 +357,11 @@ def fetch_oran_specs(query: str = None, max_results: int = 2, save_dir: str = No
                 # If it's a direct URL, we can use requests (faster, safer, handles existing files)
                 if file_url and (file_url.startswith("http") or "/api/" in file_url):
                     full_url = urljoin(driver.current_url, file_url)
-                    filename = f"{spec_id}-{version}.pdf".replace("/", "_")
+                    suffix = remote_suffix(full_url)
+                    if suffix == ".zip":
+                        logger.info(f"Skipping {spec_id}: ZIP files can't be indexed")
+                        continue
+                    filename = titled_filename(spec_id, title, suffix)
                     path = download_file(full_url, abs_save_dir, filename)
                     if path:
                         downloaded.append(path)
@@ -457,10 +479,11 @@ def fetch_oai_docs(query=None, max_results=2, save_dir: str = None):
 
 @mcp.tool()
 def fetch_openalex_papers(
-    query, organization=None, max_results=2, save_dir: str = None
+    query: str, organization: str = None, max_results: int = 2, save_dir: str = None
 ):
     """
     Uses OpenAlex API to find Open Access versions of papers (IEEE/ACM).
+    Set organization only to limit the search to one publisher, such as "IEEE".
     """
     if save_dir is None:
         save_dir = os.path.join(SHARED_DATA_DIR, "openalex")
@@ -475,33 +498,33 @@ def fetch_openalex_papers(
         f"--- Fetching {organization if organization else ''} papers for '{query}' via OpenAlex ---"
     )
 
-    pyalex.config.email = os.getenv("OPENALEX_EMAIL")
-
     downloaded = []
 
     try:
         # Build query
         works_query = Works().search(query).filter(is_oa=True)
         if organization:
-            # Filter for publishers like IEEE or ACM
-            works_query = works_query.filter(publisher=organization)
+            publisher_id = find_publisher_id(organization)
+            if publisher_id is None:
+                return f"No publisher called {organization} found. Search again without organization."
+            works_query = works_query.filter(
+                primary_location={"source": {"publisher_lineage": publisher_id}}
+            )
 
-        results = works_query.get()[:max_results]
-
-        for work in results:
-            oa_url = work.get("best_oa_location", {}).get("pdf_url")
+        # Some papers have no PDF or refuse downloads, so keep going until there are enough
+        for work in works_query.get():
+            if len(downloaded) >= max_results:
+                break
+            oa_url = (work.get("best_oa_location") or {}).get("pdf_url")
             if oa_url:
                 # Skip MDPI links as they often block automated downloads with 403 Forbidden
                 if "mdpi.com" in oa_url.lower():
                     logger.info(f"Skipping MDPI paper to avoid 403 Forbidden: {oa_url}")
                     continue
 
-                title = (
-                    work.get("display_name", "paper")
-                    .replace("/", "-")
-                    .replace(":", "-")
+                filename = titled_filename(
+                    "openalex", work.get("display_name") or "paper"
                 )
-                filename = f"openalex_{title[:40]}.pdf"
                 path = download_file(oa_url, save_dir, filename)
                 if path:
                     downloaded.append(path)
@@ -510,7 +533,7 @@ def fetch_openalex_papers(
 
     except Exception as e:
         logger.error(f"OpenAlex error: {e}")
-        return []
+        return f"Error while fetching OpenAlex papers: {str(e)}"
 
 
 if __name__ == "__main__":

@@ -92,7 +92,6 @@ Settings are read from `.env`.
 | `GEMINI_API_KEY` | Yes | | Gemini API authentication |
 | `GEMINI_MODEL` | No | `gemini-3.8-flash` | Reasoning, answers and image captions |
 | `GEMINI_EMBED_MODEL` | No | `gemini-embedding-001` | Document and query embeddings |
-| `OPENALEX_EMAIL` | No | | Contact address sent to OpenAlex |
 
 Each embedding model gets its own index, so changing `GEMINI_EMBED_MODEL` embeds the library again on the next question.
 

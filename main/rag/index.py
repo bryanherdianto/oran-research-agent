@@ -163,7 +163,7 @@ def parse_pdf(file_path, rel_path, img_cache, job):
 
     links = {
         link: doc_img_dir / Path(link).name
-        for link in re.findall(r"!\[.*?\]\((.*?)\)", text)
+        for link in re.findall(r"!\[.*?\]\((.*?\.png)\)", text)
     }
     links = {link: path for link, path in links.items() if path.exists()}
     diagrams = [path for path in links.values() if is_diagram(path)]
