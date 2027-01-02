@@ -5,7 +5,7 @@ import requests
 import arxiv
 from pyalex import Publishers, Works
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 import logging
 import zipfile
 import time
@@ -33,6 +33,10 @@ logger = logging.getLogger(__name__)
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
 }
+
+OAI_API_URL = (
+    "https://gitlab.eurecom.fr/api/v4/projects/oai%2Fopenairinterface5g/repository"
+)
 
 # SHARED DATA DIRECTORY (Relative to this file: ../rag/data)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -153,6 +157,16 @@ def fetch_arxiv_papers(
         return f"Error while fetching ArXiv papers: {str(e)}"
 
 
+def parse_spec_number(series, spec_number):
+    """Reads "401", "38.401", "TS 38.401" or "101-1" as (series, number, part)."""
+    match = re.search(r"(?:(\d{2})\.?)?(\d{3})(?:-(\d+))?$", str(spec_number).strip())
+    if not match:
+        return None
+    series_match = re.search(r"\d{2}", str(series))
+    spec_series = match.group(1) or (series_match and series_match.group())
+    return (spec_series, match.group(2), match.group(3)) if spec_series else None
+
+
 @mcp.tool()
 def fetch_3gpp_spec(
     series="38", spec_number="331", release="Rel-18", save_dir: str = None
@@ -160,16 +174,23 @@ def fetch_3gpp_spec(
     """
     Browses the 3GPP FTP/HTTP directory for a specific Series and Spec.
     Downloads the ZIP and automatically extracts it for LLM analysis.
+    Some specs have parts. Include the part in spec_number, for example "101-1".
     """
     if save_dir is None:
         save_dir = os.path.join(SHARED_DATA_DIR, "3gpp")
 
-    # Normalize inputs
-    series = str(series).strip()
-    spec_number = str(spec_number).strip().replace(".", "")
-    release = str(release).strip()
+    spec = parse_spec_number(series, spec_number)
+    if spec is None:
+        return f"{spec_number} isn't a 3GPP spec number. Use a number such as 38.401."
+    series, number, part = spec
+    spec_name = f"TS {series}.{number}"
 
-    logger.info(f"--- Fetching 3GPP Spec {series}.{spec_number} ({release}) ---")
+    release_match = re.search(r"\d+", str(release))
+    if not release_match:
+        return f"{release} isn't a 3GPP release. Use a release such as Rel-18."
+    release = f"Rel-{release_match.group()}"
+
+    logger.info(f"--- Fetching 3GPP {spec_name} part {part} ({release}) ---")
 
     # 3GPP file server structure
     base_url = f"https://www.3gpp.org/ftp/Specs/latest/{release}/{series}_series/"
@@ -179,31 +200,41 @@ def fetch_3gpp_spec(
         response = requests.get(base_url, headers=HEADERS, timeout=15)
         if response.status_code != 200:
             logger.error(f"Could not access 3GPP Series URL: {base_url}")
-            return []
+            return (
+                f"3GPP has no {series} series for {release}, or its server is "
+                f"unavailable (HTTP {response.status_code})."
+            )
 
         # Step 2: Find the specific spec folder
         soup = BeautifulSoup(response.text, "html.parser")
         links = soup.find_all("a")
 
-        matching_files = []
-        target_token = (series + spec_number).lower()
+        # Filenames look like 38401-i70.zip, or 38101-1-if0.zip for part 1 of a spec
+        files_by_part = {}
+        pattern = re.compile(rf"{series}{number}(?:-(\d+))?-[0-9a-z]+\.zip")
 
         for link in links:
-            href = link.get("href")
-            if not href:
-                continue
-
-            # Extract just the filename from potentially complex href
-            filename = href.strip().split("/")[-1].lower()
-
-            if filename.startswith(target_token) and filename.endswith(".zip"):
+            href = (link.get("href") or "").strip()
+            match = pattern.fullmatch(href.split("/")[-1].lower())
+            if match:
                 file_url = urljoin(base_url, href)
-                matching_files.append(file_url)
+                files_by_part.setdefault(match.group(1), []).append(file_url)
 
+        if part is None and files_by_part and None not in files_by_part:
+            parts = sorted(files_by_part, key=int)
+            if len(parts) > 1:
+                names = ", ".join(f"{series}.{number}-{p}" for p in parts)
+                return (
+                    f"Nothing was downloaded: {spec_name} has several parts in {release}: "
+                    f"{names}. Fetch the part that the question is about. "
+                    "If that isn't clear, ask the user which part they want."
+                )
+            part = parts[0]
+
+        matching_files = files_by_part.get(part)
         if matching_files:
             # Sort to get the latest version (e.g. i20 > i10)
-            matching_files.sort()
-            latest_url = matching_files[-1]
+            latest_url = max(matching_files)
             logger.info(f"Found latest version: {latest_url}")
 
             zip_path = download_file(latest_url, save_dir)
@@ -234,8 +265,9 @@ def fetch_3gpp_spec(
                 logger.error(f"Unzip failed: {unzip_err}")
                 return [zip_path]
         else:
-            logger.warning(f"No document found for {series}.{spec_number} in {release}")
-            return []
+            wanted = f"{spec_name}-{part}" if part else spec_name
+            logger.warning(f"No document found for {wanted} in {release}")
+            return f"{wanted} isn't in {release}. Check the number, or try another release."
 
     except Exception as e:
         logger.error(f"Error scraping 3GPP: {e}")
@@ -413,11 +445,52 @@ def fetch_oran_specs(query: str = None, max_results: int = 2, save_dir: str = No
     return downloaded
 
 
+def list_oai_docs():
+    """Returns the path of every Markdown and PDF file in the OAI documentation."""
+    params = {"path": "doc", "ref": "develop", "per_page": 100, "recursive": True}
+    paths = []
+    page = "1"
+    while page:
+        response = requests.get(
+            f"{OAI_API_URL}/tree", params={**params, "page": page}, timeout=15
+        )
+        response.raise_for_status()
+        paths += [f["path"] for f in response.json() if f["type"] == "blob"]
+        page = response.headers.get("X-Next-Page")
+    return [path for path in paths if path.lower().endswith((".md", ".pdf"))]
+
+
+def rank_paths(query, paths):
+    """Returns the paths that match the query's words, best match first."""
+
+    def words(text):
+        return set(re.findall(r"[a-z0-9]+", text.lower()))
+
+    def matches(word, path):
+        # "F1" finds "F1AP-lib.md", and "tutorials" finds "handover-tutorial.md"
+        return any(
+            part.startswith(word) or (len(part) > 3 and word.startswith(part))
+            for part in words(path.removeprefix("doc/"))
+        )
+
+    scores = dict.fromkeys(paths, 0)
+    for word in words(query):
+        found = [path for path in paths if matches(word, path)]
+        for path in found:
+            # A word that few files share says more about what is wanted
+            scores[path] += 1 / len(found)
+
+    best = max(scores.values(), default=0)
+    ranked = sorted(paths, key=lambda path: -scores[path])
+    # Leave out files that only share a common word with the query
+    return [path for path in ranked if scores[path] > 0 and scores[path] >= best / 2]
+
+
 @mcp.tool()
-def fetch_oai_docs(query=None, max_results=2, save_dir: str = None):
+def fetch_oai_docs(query: str = None, max_results: int = 2, save_dir: str = None):
     """
     Crawls OpenAirInterface (OAI) GitLab for documentation using the REST API.
-    Supports filtering by filename or path (e.g., 'F1', 'NGC', 'L2').
+    Finds files by the words in their name (e.g., 'F1 design', 'handover', 'sidelink').
     """
     if save_dir is None:
         save_dir = os.path.join(SHARED_DATA_DIR, "oai")
@@ -430,45 +503,23 @@ def fetch_oai_docs(query=None, max_results=2, save_dir: str = None):
 
     logger.info(f"--- Fetching OAI Documentation (Query: {query}) via GitLab API ---")
 
-    # URL for OAI repository tree
-    api_url = "https://gitlab.eurecom.fr/api/v4/projects/oai%2Fopenairinterface5g/repository/tree"
-
-    params = {"path": "doc", "ref": "develop", "per_page": 100, "recursive": True}
-
     try:
-        response = requests.get(api_url, params=params, timeout=15)
-        logger.info(f"OAI API Status: {response.status_code}")
-
-        if response.status_code != 200:
-            logger.error(f"API Error: {response.text}")
-            return []
-
-        files = response.json()
-        logger.info(f"API found {len(files)} potential items in 'doc/'")
+        paths = list_oai_docs()
+        matching = rank_paths(query or "", paths)
+        if not matching:
+            names = ", ".join(path.removeprefix("doc/") for path in paths)
+            return f"No OAI document has a name matching '{query}'. Search for one of: {names}"
 
         downloaded = []
-
-        for file in files:
-            # Match .md and .pdf files specifically
-            if file.get("type") == "blob" and file["name"].lower().endswith(
-                (".md", ".pdf")
-            ):
-                # Filter by query if provided (check folder path or filename)
-                if query and query.lower() not in file["path"].lower():
-                    continue
-
-                # The GitLab API requires paths to be URL encoded (slashes become %2F)
-                file_path_encoded = file["path"].replace("/", "%2F")
-                raw_url = f"https://gitlab.eurecom.fr/api/v4/projects/oai%2Fopenairinterface5g/repository/files/{file_path_encoded}/raw?ref=develop"
-
-                logger.info(f"Attempting to download OAI doc: {file['name']}")
-                path = download_file(raw_url, save_dir, file["name"])
-                if path:
-                    downloaded.append(path)
-
-                # Use the configured record limit
-                if len(downloaded) >= max_results:
-                    break
+        for file_path in matching[:max_results]:
+            raw_url = f"{OAI_API_URL}/files/{quote(file_path, safe='')}/raw?ref=develop"
+            folder, _, filename = file_path.rpartition("/")
+            if filename.lower() == "readme.md":
+                # Several folders have one, so the folder name tells them apart
+                filename = f"{folder.split('/')[-1]}-{filename}"
+            path = download_file(raw_url, save_dir, filename)
+            if path:
+                downloaded.append(path)
 
         return downloaded
 
