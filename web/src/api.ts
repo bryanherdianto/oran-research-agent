@@ -56,6 +56,11 @@ export async function uploadDocument(file: File): Promise<void> {
   await request("/api/documents", { method: "POST", body });
 }
 
+export async function deleteDocument(path: string): Promise<void> {
+  const encoded = path.split("/").map(encodeURIComponent).join("/");
+  await request(`/api/documents/${encoded}`, { method: "DELETE" });
+}
+
 export async function rebuildIndex(captionImages: boolean): Promise<void> {
   await request("/api/index/rebuild", {
     method: "POST",

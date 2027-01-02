@@ -1,5 +1,10 @@
 import { useId, useRef, useState } from "react";
-import { rebuildIndex, uploadDocument, type LibraryDocument } from "./api";
+import {
+  deleteDocument,
+  rebuildIndex,
+  uploadDocument,
+  type LibraryDocument,
+} from "./api";
 
 interface LibraryProps {
   documents: LibraryDocument[] | null;
@@ -20,11 +25,15 @@ function formatSize(bytes: number): string {
 export function Library(props: LibraryProps) {
   const { documents, loadError, onReload, captionImages, onCaptionImagesChange, agentRunning } =
     props;
-  const [busy, setBusy] = useState<"upload" | "rebuild" | null>(null);
+  const [busy, setBusy] = useState<"upload" | "rebuild" | "delete" | null>(null);
+  const [toDelete, setToDelete] = useState<LibraryDocument | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const fileInput = useRef<HTMLInputElement>(null);
   const confirmDialog = useRef<HTMLDialogElement>(null);
+  const deleteDialog = useRef<HTMLDialogElement>(null);
+  const uploadButton = useRef<HTMLButtonElement>(null);
   const captionId = useId();
+  const deleteId = useId();
   const confirmId = useId();
 
   async function handleFiles(files: File[]) {
@@ -45,6 +54,22 @@ export function Library(props: LibraryProps) {
     setBusy(null);
   }
 
+  async function handleDelete(document: LibraryDocument) {
+    deleteDialog.current?.close();
+    setBusy("delete");
+    setMessages([]);
+    try {
+      await deleteDocument(document.path);
+      setMessages([{ text: `Deleted ${document.name}.`, failed: false }]);
+    } catch (error) {
+      setMessages([{ text: (error as Error).message, failed: true }]);
+    }
+    await onReload();
+    setBusy(null);
+    // The button that opened the dialog is gone, so give keyboard focus a new home
+    uploadButton.current?.focus();
+  }
+
   async function handleRebuild() {
     confirmDialog.current?.close();
     setBusy("rebuild");
@@ -62,9 +87,10 @@ export function Library(props: LibraryProps) {
     <div className="library">
       <div className="library-actions">
         <button
+          ref={uploadButton}
           type="button"
-          disabled={busy !== null}
-          onClick={() => fileInput.current?.click()}
+          aria-disabled={busy !== null}
+          onClick={() => busy === null && fileInput.current?.click()}
         >
           {busy === "upload" ? "Uploading" : "Upload files"}
         </button>
@@ -111,10 +137,24 @@ export function Library(props: LibraryProps) {
           {documents.map((document) => (
             <li key={document.path}>
               <span className="document-name">{document.name}</span>
-              <span className="document-meta">
-                {document.source === "Unknown" ? "Uploaded" : document.source},{" "}
-                {formatSize(document.size)}
-              </span>
+              <div className="document-footer">
+                <span className="document-meta">
+                  {document.source === "Unknown" ? "Uploaded" : document.source},{" "}
+                  {formatSize(document.size)}
+                </span>
+                <button
+                  type="button"
+                  className="destructive"
+                  aria-label={`Delete ${document.name}`}
+                  disabled={busy !== null || agentRunning}
+                  onClick={() => {
+                    setToDelete(document);
+                    deleteDialog.current?.showModal();
+                  }}
+                >
+                  Delete
+                </button>
+              </div>
             </li>
           ))}
         </ul>
@@ -144,6 +184,27 @@ export function Library(props: LibraryProps) {
           {busy === "rebuild" ? "Rebuilding" : "Rebuild index"}
         </button>
       </div>
+
+      <dialog ref={deleteDialog} className="confirm" aria-labelledby={deleteId}>
+        <h2 id={deleteId}>Delete this document?</h2>
+        <p className="document-name">{toDelete?.name}</p>
+        <p>
+          The file is permanently deleted from your library folder, and the agent can no
+          longer search it.
+        </p>
+        <div className="confirm-actions">
+          <button type="button" onClick={() => deleteDialog.current?.close()}>
+            Keep document
+          </button>
+          <button
+            type="button"
+            className="destructive"
+            onClick={() => toDelete && void handleDelete(toDelete)}
+          >
+            Delete
+          </button>
+        </div>
+      </dialog>
 
       <dialog ref={confirmDialog} className="confirm" aria-labelledby={confirmId}>
         <h2 id={confirmId}>Rebuild the whole index?</h2>

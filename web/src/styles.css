@@ -113,8 +113,23 @@ button.primary:active {
   color: #fff;
 }
 
+button.destructive {
+  background: transparent;
+  color: var(--error-text);
+}
+
+button.destructive:hover {
+  border-color: var(--error);
+}
+
+button.destructive:active {
+  background: var(--popover);
+}
+
 button:disabled,
-button.primary:disabled {
+button[aria-disabled="true"],
+button.primary:disabled,
+button.destructive:disabled {
   border-color: var(--border);
   background: transparent;
   color: var(--text-muted);
@@ -542,6 +557,19 @@ pre {
   font-size: 12px;
 }
 
+.document-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.document-footer button {
+  margin-right: -10px;
+  padding-inline: 10px;
+  font-size: 12px;
+}
+
 .document-meta {
   color: var(--text-muted);
   font-size: 12px;
@@ -632,6 +660,12 @@ dialog::backdrop {
 
 .confirm p {
   color: var(--text-muted);
+}
+
+.confirm .document-name {
+  margin-bottom: 8px;
+  color: var(--text);
+  overflow-wrap: anywhere;
 }
 
 .confirm-actions {

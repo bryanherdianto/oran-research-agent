@@ -128,9 +128,26 @@ def is_diagram(image_path):
     return min(image.width, image.height) >= MIN_IMAGE_PX
 
 
+def image_dir(rel_path):
+    """Returns the folder for images extracted from one document."""
+    return IMG_DIR / re.sub(r"[^\w-]", "_", rel_path)
+
+
+def delete_document(rel_path):
+    """
+    Deletes a document and its extracted images. Its text leaves the cache and the
+    index on the next sync. Raises FileNotFoundError if it is not in the library.
+    """
+    # Comparing with the scanned paths also keeps deletion inside the data directory
+    if rel_path not in scan_files():
+        raise FileNotFoundError(rel_path)
+    (DATA_DIR / rel_path).unlink()
+    shutil.rmtree(image_dir(rel_path), ignore_errors=True)
+
+
 def parse_pdf(file_path, rel_path, img_cache, job):
     """Converts a PDF to Markdown. Images become captions if the job asks for them."""
-    doc_img_dir = IMG_DIR / re.sub(r"[^\w-]", "_", rel_path)
+    doc_img_dir = image_dir(rel_path)
     if doc_img_dir.exists():
         shutil.rmtree(doc_img_dir)
     os.makedirs(doc_img_dir)
@@ -400,6 +417,12 @@ def load_nodes(files, reparse, job):
     """Loads and chunks every file. Files that cannot be read are skipped."""
     doc_cache = {} if reparse else load_json_cache(DOC_CACHE_PATH)
     img_cache = load_json_cache(IMG_CACHE_PATH)
+
+    deleted = doc_cache.keys() - files.keys()
+    if deleted:
+        for rel_path in deleted:
+            del doc_cache[rel_path]
+        save_json_cache(DOC_CACHE_PATH, doc_cache)
 
     nodes = []
     for number, rel_path in enumerate(files, start=1):

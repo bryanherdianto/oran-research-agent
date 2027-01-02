@@ -19,6 +19,7 @@ from rag.index import (
     DATA_DIR,
     SUPPORTED_SUFFIXES,
     build_metadata,
+    delete_document,
     get_index,
     scan_files,
 )
@@ -98,6 +99,14 @@ def upload_document(file: UploadFile):
     except FileExistsError:
         raise HTTPException(409, "A file with this name is already in the library.")
     return {"path": name}
+
+
+@app.delete("/api/documents/{path:path}", status_code=204)
+def remove_document(path: str):
+    try:
+        delete_document(path)
+    except FileNotFoundError:
+        raise HTTPException(404, "This document is no longer in the library.")
 
 
 @app.post("/api/index/rebuild")

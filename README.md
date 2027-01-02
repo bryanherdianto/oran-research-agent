@@ -109,6 +109,7 @@ Each answer lists the steps the agent took, such as a library search or a downlo
 From the library panel you can:
 
 - **Upload files** in PDF, DOCX or Markdown, and see every document the agent can search.
+- **Delete** a document you no longer need. Documents stay in the library between restarts until you do.
 - Turn on **Caption diagrams** to make the diagrams in new PDFs searchable. A long document can need hundreds of requests. Captioning stops if Gemini reports that your quota is used up.
 - **Rebuild index** to parse and embed everything from scratch. You need this only to caption diagrams in documents that are already indexed: turn on **Caption diagrams** first.
 
