@@ -5,27 +5,15 @@ A chat agent for telecom literature review. Ask it about O-RAN, 3GPP or 6G topic
 It combines four pieces:
 
 - **A tool-calling agent** (LlamaIndex) running on Google Gemini, which decides when to search the library and when to fetch something new.
-- **A RAG pipeline** that parses PDF, DOCX and Markdown files, can caption diagrams with Gemini, and stores embeddings in ChromaDB.
+- **A RAG pipeline** that parses PDF, DOCX and Markdown files, can caption diagrams with Gemini, stores embeddings in ChromaDB, and finds passages with semantic search.
 - **An MCP server** that exposes five document crawlers as tools.
 - **A React and TypeScript chat interface**, backed by a small FastAPI server.
 
 ## How it works
 
-```mermaid
-flowchart LR
-    User([User]) <--> UI[React chat]
-    UI <--> API[FastAPI server]
-    API <--> Agent[LlamaIndex agent]
-    Agent <--> Gemini[Gemini API]
-    Agent -->|question| RAG[RAG query tool]
-    Agent -->|fetch| MCP[MCP server]
-    MCP --> Sources[(arXiv, 3GPP, O-RAN,<br/>OAI, OpenAlex)]
-    MCP -->|saves files| Data[main/rag/data]
-    API -->|uploads| Data
-    Data --> Ingest[Parse, caption, chunk, embed]
-    Ingest --> Chroma[(ChromaDB)]
-    RAG <--> Chroma
-```
+![Architecture diagram. The user talks to a React chat, which talks to a FastAPI server and a LlamaIndex agent running on Gemini. The agent sends questions to the RAG query tool, which searches ChromaDB, and fetches documents through an MCP server from arXiv, 3GPP, O-RAN, OAI and OpenAlex. Fetched and uploaded files go to the document library, where they are parsed, captioned, chunked and embedded into ChromaDB.](docs/architecture.png)
+
+Gemini also creates the embeddings, writes the optional diagram captions, and answers from the chunks that the RAG query tool finds. The document library is the `main/rag/data/` folder.
 
 ### Crawler tools
 
@@ -47,6 +35,14 @@ flowchart LR
 Before each library search, the app compares the index with the files in `main/rag/data/`. It embeds only new or changed chunks and removes chunks whose file is gone, so uploads and downloads are searchable on the next question. An interrupted build continues from the last saved batch.
 
 Parsed text and image captions are cached by file hash, so unchanged files are not parsed or captioned again.
+
+### Library search
+
+The RAG query tool uses semantic search, which compares meaning instead of exact words:
+
+1. The question is embedded with the same Gemini model as the documents.
+2. ChromaDB returns the five chunks closest in meaning.
+3. Gemini writes an answer from those chunks and passes it to the agent.
 
 ## Getting started
 
@@ -128,12 +124,14 @@ main/
     └── client_tools.py  Starts the server and loads its tools
 web/
 └── src/                 React chat interface
+docs/architecture.png    Architecture diagram shown above
 DESIGN.md                Visual design reference for the interface
 ```
 
 ## Known limitations
 
 - **Short chat memory.** The agent sees the last five answered questions in the current chat, but not the search results behind them. A new chat or a page reload clears it.
+- **No keyword search.** Semantic search can miss exact codes, such as band `n78` or a table number.
 - **Equations are mostly not searchable.** PDF equations are often extracted as images, and the small ones are left out of the index. The text around them is kept.
 - **Crawlers depend on external sites.** Changes to the 3GPP or O-RAN pages can break them.
 - **Answers can be wrong.** Check them against the source document before relying on them.
